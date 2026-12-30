@@ -74,12 +74,7 @@
         line(@[space(), self.practiceButton])], 14);
 }
 
-- (NSStackView *)practicePage {
-    self.practiceReceipt = label(@"", self.textSize+3, NO);
-    self.doneButton = actionButton(self, @"Done", @selector(endPractice));
-    return column(@[self.practiceReceipt, label(@"Practice never records or sends messages.", self.textSize, YES),
-                    line(@[space(), self.doneButton])], 16);
-}
+#import "Practice.h"
 
 - (void)buildWindow {
     if (!self.textSize) self.textSize = MAX(13, [NSFont preferredFontForTextStyle:NSFontTextStyleBody options:@{}].pointSize);
@@ -122,11 +117,13 @@
 }
 
 - (void)showTab:(SetupTab)tab {
-    [self cancelGesture];
+    [self resetPracticeUSB];
     self.setupOpen = YES;
     self.testing = tab == PracticeTab;
     if (!self.inFlight) self.message = nil;
     if (!self.setupWindow) [self buildWindow];
+    self.demoStarted = NO;
+    if (self.testing) [self showDemo:@"Try the on-screen mic" hint:@"Click the mic or press Return to simulate a tap."];
     self.tabs.selectedSegment = tab;
     NSView *document = self.scroll.documentView;
     NSView *page = self.pages[tab];
@@ -141,7 +138,7 @@
         ]];
         [document scrollPoint:NSZeroPoint];
     }
-    NSArray<NSButton *> *buttons = @[self.primaryButton, self.practiceButton, self.doneButton];
+    NSArray<NSButton *> *buttons = @[self.primaryButton, self.practiceButton, self.transmitterButton];
     for (NSButton *button in buttons) button.keyEquivalent = button == buttons[tab] ? @"\r" : @"";
     self.setupWindow.defaultButtonCell = buttons[tab].cell;
     [self refreshUI];
@@ -168,7 +165,7 @@
 
 - (void)leaveSetup {
     if (!self.setupOpen) return;
-    [self cancelGesture];
+    [self resetPracticeUSB];
     self.setupOpen = self.testing = NO;
     if (!self.inFlight) self.message = nil;
     [self refreshUI];
@@ -271,5 +268,5 @@
     updateLabel(self.sendHint, self.finishEnabled || self.reviewEnabled ?
         @"Allow Accessibility and keep your T3 chat focused. Single taps now wait 0.4 seconds. See Send Setup for shortcut requirements." :
         @"Both actions are optional. With both off, a single tap works immediately once you close settings.");
-    updateLabel(self.practiceReceipt, self.message ?: (connected ? @"Tap the pairing button" : @"Check the receiver in Device"));
+    [self refreshPractice:s];
 }

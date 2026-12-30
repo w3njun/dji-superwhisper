@@ -239,6 +239,90 @@ int main(void) {
         [app press:0 at:5.05];
         assert(!app.pendingUntil);
         puts("ok - setup and Practice drain deferred taps, pairs and partial presses");
+        app = [MenuFixture new];
+        app.usb = SetupUSBMissing;
+        app.denied = YES;
+        app.textSize = 20;
+        [app buildMenu];
+        [app pollTick];
+        [app showPractice];
+        assert([app.setupWindow.defaultButtonCell image] && !app.doneButton.keyEquivalent.length);
+        assert(app.transmitterButton.enabled && app.transmitterButton.image &&
+               app.transmitterButton.accessibilityLabel.length && [app.transmitterButton.keyEquivalent isEqual:@"\r"]);
+        NSImageView *confirmation = app.usbCheck;
+        assert(confirmation && confirmation.hidden);
+        assert(app.practiceReceipt.frame.size.width >= 0.65 * app.setupWindow.contentView.bounds.size.width);
+        NSString *offline = app.practiceReceipt.stringValue;
+        assert([offline containsString:@"receiver"]);
+        [app.transmitterButton performClick:nil];
+        [app pollTick];
+        assert([app.demoReceipt.stringValue containsString:@"stop"] && [app.practiceReceipt.stringValue isEqual:offline]);
+        app.usb = SetupUSBDetected;
+        [app pollTick];
+        assert([app.practiceReceipt.stringValue containsString:@"Device"]);
+        [app.transmitterButton performClick:nil];
+        assert([app.demoReceipt.stringValue containsString:@"complete"]);
+        [app.doubleDemoButton performClick:nil];
+        assert([app.demoReceipt.stringValue containsString:@"Double tap"] && !app.message && !app.pendingUntil);
+        assert(!app.requests && !app.saved.count && !app.finishEnabled && !app.reviewEnabled);
+        puts("ok - 20 pt offline illustration, Return and double demo work without USB or access");
+
+        app.denied = NO;
+        [app pollTick];
+        NSString *waiting = app.practiceReceipt.stringValue;
+        assert([waiting containsString:@"pairing button"]);
+        [app simulateTap];
+        assert([app.practiceReceipt.stringValue isEqual:waiting] && !app.pendingUntil && confirmation.hidden);
+        [app press:1 at:1.1]; [app press:0 at:1.105];
+        assert(confirmation.hidden && !app.pendingUntil && !app.usbStarted);
+        [app press:1 at:2]; [app press:0 at:2.05];
+        assert([app.practiceReceipt.stringValue containsString:@"Tap detected"] && app.timer && !confirmation.hidden);
+        [app simulateTap];
+        [app press:1 at:2.2]; [app press:0 at:2.25];
+        app.clock = 2.5;
+        app.timer();
+        assert(!app.pendingUntil && [app.practiceReceipt.stringValue containsString:@"Double tap detected"]);
+        assert([app.demoReceipt.stringValue containsString:@"complete"]);
+        [app press:1 at:3];
+        [app handleDevice:app.activeDevice page:12 usage:0xEA value:1 stamp:3 now:3];
+        [app press:0 at:3.05];
+        assert(!app.pendingUntil);
+        app.clock = 3.05;
+        [app handleDevice:app.activeDevice page:12 usage:0xEA value:0 stamp:3.05 now:3.05];
+        [app press:1 at:3.07]; [app press:0 at:3.09];
+        app.clock = 3.46;
+        app.timer();
+        assert(!app.pendingUntil && [app.practiceReceipt.stringValue containsString:@"stop"]);
+        [app simulateDoubleTap];
+        assert([app.practiceReceipt.stringValue containsString:@"stop"]);
+        [app press:1 at:4]; [app press:0 at:4.05];
+        app.clock = 4.46;
+        app.timer();
+        assert([app.practiceReceipt.stringValue containsString:@"complete"]);
+        puts("ok - independent USB and demo receipts, overlapping usages, bounce and double without phantom start");
+
+        for (int exit = 0; exit < 7; exit++) {
+            double t = 5 + exit;
+            [app press:1 at:t]; [app press:0 at:t+.05];
+            assert(app.pendingUntil);
+            dispatch_block_t stale = app.timer;
+            switch (exit) {
+                case 0: [app showDevice]; [app showPractice]; break;
+                case 1: [app.setupWindow close]; assert(!app.setupOpen); [app showPractice]; break;
+                case 2: [app togglePause]; [app togglePause]; break;
+                case 3: app.usb = SetupUSBMissing; [app pollTick]; app.usb = SetupUSBDetected; [app pollTick]; break;
+                case 4: app.denied = YES; [app pollTick]; app.denied = NO; [app pollTick]; break;
+                case 5: app.denied = YES; [app refreshUI]; app.denied = NO; [app refreshUI]; break;
+                case 6: app.usb = SetupUSBMultiple; [app refreshUI]; app.usb = SetupUSBDetected; [app refreshUI]; break;
+            }
+            assert(!app.pendingUntil);
+            stale();
+            assert([app.practiceReceipt.stringValue isEqual:waiting] && !app.message && confirmation.hidden);
+        }
+        [app.doneButton performClick:nil];
+        assert(!app.setupOpen && !app.testing && !app.saved.count);
+        puts("ok - tab, close, pause, disconnect and permission loss invalidate delayed USB feedback");
+
         NSAppleEventDescriptor *event = [NSAppleEventDescriptor appleEventWithEventClass:kCoreEventClass
             eventID:kAEOpenApplication targetDescriptor:NSAppleEventDescriptor.currentProcessDescriptor
             returnID:kAutoGenerateReturnID transactionID:kAnyTransactionID];
@@ -254,7 +338,7 @@ int main(void) {
         [cli endPractice];
         assert(!cli.testing && !cli.pendingUntil);
         puts("ok - login event detection and --test-button receipt without a window");
-        puts("13 menu cases passed");
+        puts("16 menu cases passed");
         return 0;
     }
 }

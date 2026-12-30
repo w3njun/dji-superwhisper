@@ -29,6 +29,11 @@ static double seconds(uint64_t ticks) {
 @property (strong) NSArray<NSStackView *> *pages;
 @property (strong) NSImage *setupIcon;
 @property (strong) NSTextField *headline, *instructions, *loginLabel, *sendHint, *practiceReceipt;
+@property (strong) NSButton *transmitterButton, *doubleDemoButton;
+@property (strong) NSTextField *demoReceipt, *demoHint;
+@property (strong) NSImageView *usbCheck;
+@property BOOL demoStarted, usbStarted, usbVerified;
+@property (copy) NSString *usbReceipt;
 @property (strong) SetupRow *usbRow, *accessRow, *buttonRow, *appRow, *micRow;
 @property (strong) NSButton *primaryButton, *helpButton, *monitorButton, *accessibilityButton, *practiceButton, *doneButton;
 @property (strong) NSSwitch *loginItem, *finishItem, *reviewItem;
@@ -241,9 +246,16 @@ static void changedFocus(AXObserverRef observer, AXUIElementRef element, CFStrin
     }];
 }
 
+- (void)resetPracticeUSB {
+    [self cancelGesture];
+    if (self.usbReceipt) self.message = nil;
+    self.usbStarted = self.usbVerified = NO;
+    self.usbReceipt = nil;
+}
+
 - (void)setActiveDevice:(IOHIDDeviceRef)device {
     if (_activeDevice != device && !self.inFlight && !self.failed) self.message = nil;
-    [self cancelGesture];
+    [self resetPracticeUSB];
     _activeDevice = device;
     resetTap(&tap, device, self.now);
 }
@@ -353,6 +365,31 @@ static void changedFocus(AXObserverRef observer, AXUIElementRef element, CFStrin
     }];
 }
 
+- (void)practiceUSBReceipt:(NSString *)text verified:(BOOL)verified {
+    self.usbVerified = verified;
+    self.usbReceipt = text;
+    [self receipt:text];
+}
+
+// Acknowledge the release now. Only advance the exercise after the pair window.
+- (void)practiceSingle:(NSUInteger)gesture {
+    if (!self.testing || gesture != self.gesture || !self.pendingUntil) return;
+    self.pendingUntil = 0;
+    if (self.paused || !self.activeDevice || ![self hasInputMonitoring]) {
+        [self stopHID];
+        [self refreshUI];
+        return;
+    }
+    if (tap.down) {
+        [self cancelGesture];
+        [self practiceUSBReceipt:@"Tap cancelled · Try again" verified:NO];
+        return;
+    }
+    self.usbStarted = !self.usbStarted;
+    [self practiceUSBReceipt:self.usbStarted ? @"Tap detected · Tap again to stop" :
+                                             @"Tap detected · Start and stop complete" verified:YES];
+}
+
 - (void)handleDevice:(IOHIDDeviceRef)device page:(uint32_t)page usage:(uint32_t)usage
                value:(long)value stamp:(double)stamp now:(double)now {
     if (self.paused || self.inFlight || (self.setupOpen && !self.testing)) return;
@@ -364,7 +401,8 @@ static void changedFocus(AXObserverRef observer, AXUIElementRef element, CFStrin
     if (press == InvalidPress) {
         if (pairing && (self.pendingUntil || self.review)) {
             [self cancelGesture];
-            [self receipt:@"Tap cancelled · Try again"];
+            if (self.testing) [self practiceUSBReceipt:@"Tap cancelled · Try again" verified:NO];
+            else [self receipt:@"Tap cancelled · Try again"];
         }
         return;
     }
@@ -380,22 +418,24 @@ static void changedFocus(AXObserverRef observer, AXUIElementRef element, CFStrin
     if (press == DoublePress) {
         if (self.testing) {
             self.pendingUntil = 0;
-            [self receipt:@"Double tap detected · No toggle sent"];
+            [self practiceUSBReceipt:@"Double tap detected · Nothing sent" verified:YES];
         } else [self doubleTap];
         return;
     }
     if (stamp - tap.start < 0.01) {
         [self cancelGesture];
-        [self receipt:@"Press briefly, then release"];
+        if (self.testing) [self practiceUSBReceipt:@"Press briefly, then release" verified:NO];
+        else [self receipt:@"Press briefly, then release"];
         return;
     }
     self.canPair = stamp - tap.start <= 0.3;
     self.pendingUntil = stamp + pairWindow;
+    NSUInteger gesture = ++self.gesture;
     if (self.testing) {
-        [self receipt:@"Tap detected · No toggle sent"];
+        [self practiceUSBReceipt:@"Tap detected" verified:YES];
+        [self after:fmax(0, self.pendingUntil - self.now) run:^{ [self practiceSingle:gesture]; }];
         return;
     }
-    NSUInteger gesture = ++self.gesture;
     self.first = self.context;
     [self watchFocus:self.first];
     [self after:fmax(0, self.pendingUntil - self.now) run:^{ [self singleTap:gesture]; }];
@@ -480,6 +520,9 @@ static void changedFocus(AXObserverRef observer, AXUIElementRef element, CFStrin
     SetupState state = { .usb = self.usb, .access = access,
         .activeDevice = !!self.activeDevice, .hidBlocked = !self.hidManager, .paused = self.paused,
         .installed = installed, .helpRequested = self.helpRequested, .input = self.inputState };
+    // A refresh can observe revoked access before the next HID poll.
+    if (self.testing && !buttonConnected(state) && (self.usbReceipt || tap.down))
+        [self resetPracticeUSB];
     self.plan = setupPlan(state);
     if (self.setupWindow) [self refreshWindow:state];
     if (self.plan.step != SetupReady) icon = @"exclamationmark.triangle";
@@ -684,7 +727,7 @@ static void changedFocus(AXObserverRef observer, AXUIElementRef element, CFStrin
 }
 
 - (void)toggleTest {
-    [self cancelGesture];
+    [self resetPracticeUSB];
     self.testing = !self.testing;
     self.message = nil;
     self.failed = NO;
