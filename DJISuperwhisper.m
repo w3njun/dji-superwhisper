@@ -3,6 +3,9 @@
 #import <IOKit/hidsystem/IOHIDLib.h>
 #import <mach/mach_time.h>
 #import "Sources/Tap.h"
+#import "Sources/Input.h"
+#import "Sources/Modes.h"
+#import "Sources/Menu.h"
 
 static NSString *const superwhisperID = @"com.superduper.superwhisper";
 
@@ -12,11 +15,21 @@ static double seconds(uint64_t ticks) {
     return (double)ticks * scale.numer / scale.denom / NSEC_PER_SEC;
 }
 
-@interface AppDelegate : NSObject <NSApplicationDelegate> {
+@interface AppDelegate : NSObject <NSApplicationDelegate, NSMenuDelegate> {
     Tap tap;
 }
 @property (strong) NSStatusItem *statusItem;
 @property (strong) NSMenuItem *statusLine, *detailLine, *permissionItem, *pauseItem, *testItem, *settingsItem;
+@property (strong) NSMenuItem *retryItem, *modeItem, *loginItem;
+@property (copy) NSString *displayedIcon;
+@property InputState inputState;
+@property SMAppServiceStatus loginStatus;
+@property BOOL live, checking, loginBusy, loadingModes, tracking;
+@property NSUInteger commandNumber, loginRevision;
+@property (strong) NSURL *installedURL;
+@property (copy) NSArray<NSDictionary *> *modes;
+@property (copy) NSArray<NSDictionary *> *documentsModes;
+@property BOOL modesDirty;
 @property (assign) IOHIDManagerRef hidManager;
 @property (nonatomic, assign) IOHIDDeviceRef activeDevice;
 @property BOOL paused, testing, inFlight, failed;
@@ -114,19 +127,31 @@ static void input(void *ctx, IOReturn result, void *sender, IOHIDValueRef value)
 }
 
 - (void)sendToSuperwhisper:(BOOL)settings {
-    if (self.inFlight || (!settings && (self.paused || self.testing))) return;
+    NSURL *url = [NSURL URLWithString:settings ? @"superwhisper://settings" : @"superwhisper://record"];
+    [self openCommand:url];
+}
+
+- (void)selectMode:(NSMenuItem *)sender {
+    [self openCommand:modeURL(sender.representedObject)];
+}
+
+- (void)openCommand:(NSURL *)url {
+    BOOL settings = [url.host isEqual:@"settings"];
+    BOOL mode = [url.host isEqual:@"mode"];
+    if (!url || self.inFlight || self.testing || (!settings && !mode && self.paused)) return;
     NSURL *target = self.targetURL;
+    if (self.live) self.installedURL = target;
     if (!target) {
         self.failed = YES;
         self.message = nil;
         [self refreshUI];
         return;
     }
+    NSUInteger command = ++self.commandNumber;
     self.inFlight = YES;
     self.failed = NO;
-    self.message = settings ? @"Opening settings…" : @"Sending toggle…";
+    self.message = settings ? @"Opening settings…" : mode ? @"Switching mode…" : @"Sending toggle…";
     [self refreshUI];
-    NSURL *url = [NSURL URLWithString:settings ? @"superwhisper://settings" : @"superwhisper://record"];
     NSWorkspaceOpenConfiguration *config = NSWorkspaceOpenConfiguration.configuration;
     // Only the explicit Settings action should bring another app forward.
     config.activates = settings;
@@ -141,7 +166,16 @@ static void input(void *ctx, IOReturn result, void *sender, IOHIDValueRef value)
             tap.latest = seconds(mach_absolute_time());
             self.failed = error || ![app.bundleIdentifier isEqualToString:superwhisperID];
             if (self.failed) self.message = @"Check Superwhisper before trying again";
-            else self.message = settings ? nil : @"Toggle sent · Check Superwhisper";
+            else {
+                self.message = settings ? nil : mode ? @"Mode request sent" : @"Toggle sent · Check Superwhisper";
+                if (self.message) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC),
+                    dispatch_get_main_queue(), ^{
+                        if (self.commandNumber == command && !self.testing) {
+                            self.message = nil;
+                            [self refreshUI];
+                        }
+                    });
+            }
             [self refreshUI];
         });
     }];
@@ -165,74 +199,218 @@ static void input(void *ctx, IOReturn result, void *sender, IOHIDValueRef value)
 - (NSMenu *)buildMenu {
     NSMenu *menu = [NSMenu new];
     menu.autoenablesItems = NO;
-    NSMenuItem *(^item)(NSString *, SEL _Nullable, NSString *) = ^(NSString *title, SEL _Nullable action, NSString *key) {
-        NSMenuItem *row = [menu addItemWithTitle:title action:action keyEquivalent:key];
-        row.target = self;
-        row.enabled = action != NULL;
-        return row;
-    };
-    self.statusLine = [NSMenuItem sectionHeaderWithTitle:@"DJI Superwhisper"];
+    menu.delegate = self;
+    menu.minimumWidth = 252;
+    self.statusLine = [NSMenuItem sectionHeaderWithTitle:@"Wireless Mic Rx"];
     [menu addItem:self.statusLine];
-    self.detailLine = item(@"", NULL, @"");
-    self.permissionItem = item(@"Open Input Monitoring…", @selector(requestInputMonitoring), @"");
+    self.detailLine = addRow(menu, self, @"Checking input…", nil, NULL, @"");
+    self.permissionItem = addRow(menu, self, @"Open Input Monitoring…", @"lock.shield", @selector(requestInputMonitoring), @"");
     [menu addItem:NSMenuItem.separatorItem];
-    self.testItem = item(@"Test Button Without Recording", @selector(toggleTest), @"t");
-    self.pauseItem = item(@"Pause Button", @selector(togglePause), @"p");
+    self.testItem = addRow(menu, self, @"Test Button", @"button.programmable", @selector(toggleTest), @"t");
+    self.testItem.toolTip = @"Check the pairing button without recording";
+    self.pauseItem = addRow(menu, self, @"Pause Button", @"pause", @selector(togglePause), @"p");
+    self.retryItem = addRow(menu, self, @"Retry Connection", @"arrow.clockwise", @selector(retry), @"r");
     [menu addItem:NSMenuItem.separatorItem];
-    item(@"Select Wireless Mic Rx in Superwhisper", NULL, @"");
-    self.settingsItem = item(@"Superwhisper Settings…", @selector(openSettings), @",");
+    self.modeItem = addRow(menu, self, @"Superwhisper Mode", @"square.stack", NULL, @"");
+    self.modeItem.submenu = [NSMenu new];
+    self.modeItem.submenu.autoenablesItems = NO;
+    [self rebuildModes];
+    self.settingsItem = addRow(menu, self, @"Superwhisper Settings…", @"slider.horizontal.3", @selector(openSettings), @",");
+    self.loginItem = addRow(menu, self, @"Launch at Login", nil, @selector(changeLogin), @"");
     [menu addItem:NSMenuItem.separatorItem];
-    item(@"With thanks to @phuaky and @Misakago", NULL, @"");
-    item(@"Quit DJI Superwhisper", @selector(quitApp), @"q");
+    addRow(menu, self, @"About DJI Superwhisper", @"info.circle", @selector(about), @"");
+    addRow(menu, self, @"Quit DJI Superwhisper", @"power", @selector(quitApp), @"q");
     return menu;
 }
 
 - (void)refreshUI {
     BOOL permitted = [self hasInputMonitoring];
-    BOOL installed = self.targetURL != nil;
-    if (installed && !self.message) self.failed = NO;
-    NSString *icon = @"mic";
-    NSString *status = @"Wireless Mic Rx connected";
-    NSString *detail = self.message ?: @"Tap to dictate. Tap again to finish.";
+    BOOL installed = (self.live ? self.installedURL : self.targetURL) != nil;
+    if (installed && !self.message && self.failed) self.failed = NO;
+    NSString *icon = @"transmitter";
+    NSString *status = @"Wireless Mic Rx · Connected";
+    NSString *detail;
+    switch (self.inputState) {
+        case InputReceiver: detail = @"Input · Wireless Mic Rx"; break;
+        case InputMismatch: detail = @"Different mic selected"; break;
+        case InputUnavailable: detail = @"Selected mic unavailable"; break;
+        default: detail = @"Check input in Superwhisper"; break;
+    }
     if (self.paused) {
         icon = @"pause.circle";
         status = @"Button paused";
-        detail = @"Resume to reconnect the receiver";
+        detail = @"Resume to reconnect";
     } else if (!permitted) {
         icon = @"exclamationmark.triangle";
         status = @"Input Monitoring required";
-        detail = @"Enable DJI Superwhisper to read the button";
+        detail = @"Allow access to the button";
     } else if (!self.hidManager) {
         icon = @"exclamationmark.triangle";
-        status = @"Receiver unavailable · Retrying…";
-        detail = @"Quit other apps using the DJI button";
+        status = @"Receiver busy · Retrying…";
+        detail = @"Quit other button apps";
     } else if (!self.activeDevice) {
         icon = @"mic.slash";
-        status = @"Waiting for Wireless Mic Rx";
+        status = @"Wireless Mic Rx · Offline";
         detail = @"Connect the USB-C receiver";
     } else if (self.testing) {
         icon = @"checkmark.circle";
-        status = @"Button test · Wireless Mic Rx connected";
-        detail = self.message ?: @"Tap the pairing button · No recording";
+        status = @"Wireless Mic Rx · Button test";
+        detail = self.message ?: @"Tap the button · No recording";
     } else if (!installed || self.failed) {
         icon = @"exclamationmark.triangle";
-        if (!installed) detail = @"Install Superwhisper to enable dictation";
+        detail = installed ? @"Couldn’t open Superwhisper" : @"Install Superwhisper";
+    } else {
+        if (self.inputState == InputMismatch || self.inputState == InputUnavailable)
+            icon = @"exclamationmark.triangle";
+        if (self.message && self.inputState == InputReceiver) detail = self.message;
     }
-    if (self.failed && installed && permitted && self.message && !self.paused && self.activeDevice) {
-        status = @"Couldn’t open Superwhisper";
-        detail = self.message;
+    setTitle(self.statusLine, status);
+    setTitle(self.detailLine, detail);
+    setHidden(self.permissionItem, permitted);
+    NSString *pause = self.paused ? @"Resume Button" : @"Pause Button";
+    if (![self.pauseItem.title isEqual:pause]) {
+        self.pauseItem.title = pause;
+        self.pauseItem.image = symbol(self.paused ? @"play" : @"pause");
     }
-    self.statusLine.title = status;
-    self.detailLine.title = detail;
-    self.permissionItem.hidden = permitted;
-    self.pauseItem.title = self.paused ? @"Resume Button" : @"Pause Button";
-    self.testItem.title = self.testing ? @"End Button Test" : @"Test Button Without Recording";
-    self.testItem.enabled = self.testing || (self.activeDevice && !self.inFlight && permitted && !self.paused);
-    self.settingsItem.enabled = installed && !self.inFlight && !self.testing;
-    NSImage *image = [NSImage imageWithSystemSymbolName:icon accessibilityDescription:@"DJI Superwhisper"];
-    image.template = YES;
-    self.statusItem.button.image = image;
-    self.statusItem.button.toolTip = [NSString stringWithFormat:@"DJI Superwhisper · %@\n%@", status, detail];
+    setTitle(self.testItem, self.testing ? @"End Button Test" : @"Test Button");
+    setEnabled(self.testItem, self.testing || (self.activeDevice && !self.inFlight && permitted && !self.paused));
+    setEnabled(self.retryItem, permitted && !self.paused && !self.inFlight);
+    setEnabled(self.settingsItem, installed && !self.inFlight && !self.testing);
+    setEnabled(self.modeItem, self.settingsItem.enabled && !self.loadingModes);
+    BOOL approval = self.loginStatus == SMAppServiceStatusRequiresApproval;
+    setTitle(self.loginItem, approval ? @"Approve Login in Settings…" : @"Launch at Login");
+    NSControlStateValue check = self.loginStatus == SMAppServiceStatusEnabled ? NSControlStateValueOn :
+        approval ? NSControlStateValueMixed : NSControlStateValueOff;
+    if (self.loginItem.state != check) self.loginItem.state = check;
+    setEnabled(self.loginItem, !self.loginBusy);
+    if (![self.displayedIcon isEqual:icon]) {
+        self.displayedIcon = icon;
+        self.statusItem.button.image = [icon isEqual:@"transmitter"] ? transmitter() : symbol(icon);
+    }
+    NSString *tip = [NSString stringWithFormat:@"DJI Superwhisper · %@\n%@", status, detail];
+    if (![self.statusItem.button.toolTip isEqual:tip]) self.statusItem.button.toolTip = tip;
+}
+
+- (void)about {
+    NSString *version = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+    showInfo([NSString stringWithFormat:@"DJI Superwhisper %@", version],
+        @"Adapted from dji-wispr by Phua Kuan Yu (@phuaky).\n\nInspired by dji-vibe-mic by Yang Xiao (@Misakago), shaanguan/mickey and josh-vincent/dji-mic-mini.\n\nMIT License · Copyright © 2026 Phua Kuan Yu");
+}
+
+- (void)retry {
+    if (self.paused || self.inFlight) return;
+    [self stopHID];
+    [self checkEnvironmentIncludingModes:YES];
+    self.failed = NO;
+    self.message = nil;
+    [self pollTick];
+}
+
+- (void)setupRules {
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"Choose a mode for each app";
+    alert.informativeText = @"In Superwhisper Settings, open Modes and edit a mode. Under “Activate for apps”, add the apps that should use it. Superwhisper applies these rules when you dictate.";
+    [alert addButtonWithTitle:@"Open Settings"];
+    [alert addButtonWithTitle:@"Cancel"];
+    [NSApp activate];
+    if ([alert runModal] == NSAlertFirstButtonReturn) [self openSettings];
+}
+
+- (void)rebuildModes {
+    NSMenu *menu = self.modeItem.submenu;
+    [menu removeAllItems];
+    NSMutableSet *keys = [NSMutableSet set];
+    for (NSArray *source in @[self.modes ?: @[], self.documentsModes ?: @[]]) {
+        for (NSDictionary *choice in source) {
+            if ([keys containsObject:choice[@"key"]]) continue;
+            [keys addObject:choice[@"key"]];
+            NSMenuItem *row = addRow(menu, self, choice[@"name"], nil, @selector(selectMode:), @"");
+            row.representedObject = choice[@"key"];
+        }
+    }
+    if (!keys.count) addRow(menu, self, @"No dictation modes found", nil, NULL, @"");
+    [menu addItem:NSMenuItem.separatorItem];
+    addRow(menu, self, @"Load from Documents…", @"folder", @selector(loadDocuments), @"");
+    addRow(menu, self, @"Set Up App Rules…", @"app.badge", @selector(setupRules), @"");
+    self.modesDirty = NO;
+}
+
+- (void)loadDocuments {
+    if (self.loadingModes) return;
+    self.loadingModes = YES;
+    [self refreshUI];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSArray *modes = readModes([NSHomeDirectory() stringByAppendingPathComponent:@"Documents/superwhisper/modes"]);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.loadingModes = NO;
+            self.documentsModes = modes;
+            self.modesDirty = YES;
+            if (!self.tracking) [self rebuildModes];
+            [self refreshUI];
+            if (!modes.count) showInfo(@"No modes loaded", @"Check ~/Documents/superwhisper/modes and allow Documents access in System Settings → Privacy & Security → Files & Folders. Then try again.");
+        });
+    });
+}
+
+- (void)menuWillOpen:(NSMenu *)menu {
+    self.tracking = YES;
+    [self checkEnvironmentIncludingModes:YES];
+}
+
+- (void)menuDidClose:(NSMenu *)menu {
+    self.tracking = NO;
+    if (self.modesDirty) [self rebuildModes];
+}
+
+- (void)checkEnvironmentIncludingModes:(BOOL)includeModes {
+    if (!self.live || self.checking) return;
+    self.checking = YES;
+    NSUInteger revision = self.loginRevision;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSURL *target = self.targetURL;
+        InputState input = target ? checkInput(superwhisperID) : InputUnknown;
+        SMAppServiceStatus login = SMAppService.mainAppService.status;
+        NSArray *modes = nil;
+        if (includeModes) modes = readModes([NSHomeDirectory() stringByAppendingPathComponent:@"superwhisper/modes"]) ?: @[];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.checking = NO;
+            self.installedURL = target;
+            self.inputState = input;
+            if (!self.loginBusy && self.loginRevision == revision) self.loginStatus = login;
+            if (modes && ![self.modes isEqual:modes]) {
+                self.modes = modes;
+                self.modesDirty = YES;
+                if (!self.tracking) [self rebuildModes];
+            }
+            [self refreshUI];
+        });
+    });
+}
+
+- (void)changeLogin {
+    if (self.loginBusy) return;
+    if (self.loginStatus == SMAppServiceStatusRequiresApproval) {
+        [SMAppService openSystemSettingsLoginItems];
+        return;
+    }
+    self.loginBusy = YES;
+    [self refreshUI];
+    BOOL disable = self.loginStatus == SMAppServiceStatusEnabled;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        SMAppService *service = SMAppService.mainAppService;
+        NSError *error = nil;
+        BOOL success = disable ? [service unregisterAndReturnError:&error] : [service registerAndReturnError:&error];
+        SMAppServiceStatus status = service.status;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.loginBusy = NO;
+            self.loginRevision++;
+            self.loginStatus = status;
+            [self refreshUI];
+            if (status == SMAppServiceStatusRequiresApproval) [SMAppService openSystemSettingsLoginItems];
+            else if (!success) showInfo(@"Couldn’t change Launch at Login",
+                error.localizedDescription ?: @"Check Login Items in System Settings and try again.");
+        });
+    });
 }
 
 - (void)requestInputMonitoring {
@@ -265,10 +443,15 @@ static void input(void *ctx, IOReturn result, void *sender, IOHIDValueRef value)
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
+    self.live = YES;
+    [self checkEnvironmentIncludingModes:YES];
     self.testing = [NSProcessInfo.processInfo.arguments containsObject:@"--test-button"];
     self.statusItem = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     self.statusItem.menu = [self buildMenu];
     [self pollTick];
+    [NSTimer scheduledTimerWithTimeInterval:10 repeats:YES block:^(NSTimer *timer) {
+        [self checkEnvironmentIncludingModes:NO];
+    }];
     [NSTimer scheduledTimerWithTimeInterval:2 repeats:YES block:^(NSTimer *timer) {
         [self pollTick];
     }];

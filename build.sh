@@ -10,7 +10,7 @@ fi
 app="build/DJI Superwhisper.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 clang -mmacosx-version-min=14.0 -fobjc-arc -O2 -Wall -Werror \
-  -framework Cocoa -framework IOKit DJISuperwhisper.m \
+  -framework Cocoa -framework IOKit -framework CoreAudio -framework ServiceManagement DJISuperwhisper.m \
   -o "$app/Contents/MacOS/DJISuperwhisper"
 cp Info.plist "$app/Contents/Info.plist"
 icons="build/AppIcon.iconset"

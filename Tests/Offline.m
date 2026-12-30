@@ -65,6 +65,63 @@ static void checkTaps(void) {
     pass("old and out-of-order input discarded");
 }
 
+static void checkInputs(void) {
+    NSDictionary *devices = @{@"rx": @"Wireless Mic Rx", @"other": @"MacBook Microphone"};
+    assert(inputState(devices, @"rx", @NO, @"other") == InputMismatch);
+    pass("pinned laptop mic overrides the correct macOS default");
+    assert(inputState(devices, @"other", @NO, @"rx") == InputReceiver);
+    pass("pinned USB receiver overrides the wrong default");
+    assert(inputState(devices, @"rx", @YES, @"other") == InputReceiver);
+    assert(inputState(devices, @"other", @YES, @"rx") == InputMismatch);
+    pass("use-default follows macOS even with a stale pinned UID");
+    assert(inputState(devices, @"rx", @NO, @"disconnected") == InputUnavailable);
+    assert(inputState(devices, nil, @YES, @"rx") == InputUnavailable);
+    pass("disconnected pin or absent default is unavailable");
+    assert(inputState(nil, @"rx", @YES, nil) == InputUnknown);
+    assert(inputState(devices, @"rx", nil, @"rx") == InputUnknown);
+    assert(inputState(devices, @"rx", @"false", @"rx") == InputUnknown);
+    assert(inputState(devices, @"rx", @NO, @"") == InputUnknown);
+    assert(inputState(devices, @"rx", @NO, @123) == InputUnknown);
+    pass("unknown preferences, malformed pin and failed enumeration stay unknown");
+}
+
+static void checkModes(void) {
+    char temp[PATH_MAX];
+    assert(realpath(NSTemporaryDirectory().fileSystemRepresentation, temp));
+    NSString *root = [@(temp) stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    assert(!readModes(root));
+    assert([fm createDirectoryAtPath:root withIntermediateDirectories:NO attributes:nil error:NULL]);
+    NSArray *data = @[
+        @{@"name": @"Zebra", @"key": @"a &+#?=/字", @"type": @"custom", @"prompt": @"private"},
+        @{@"name": @"Alpha", @"key": @"two", @"type": @"voice"},
+        @{@"name": @"Hidden", @"key": @"hidden", @"type": @"meeting"},
+        @{@"name": @"Bad", @"key": @123, @"type": @"voice"},
+        @{@"name": @" ", @"key": @"empty", @"type": @"voice"},
+        @{@"name": @"Missing", @"key": @"missing"},
+        @[], @{}
+    ];
+    for (NSUInteger i = 0; i < data.count; ++i) {
+        NSString *file = [root stringByAppendingPathComponent:[NSString stringWithFormat:@"%lu.json", i]];
+        assert([[NSJSONSerialization dataWithJSONObject:data[i] options:0 error:NULL] writeToFile:file atomically:YES]);
+    }
+    assert([@"{" writeToFile:[root stringByAppendingPathComponent:@"invalid.json"]
+                   atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
+    NSArray *modes = readModes(root);
+    assert(modes.count == 2 && [modes[0][@"name"] isEqual:@"Alpha"]);
+    assert([modes[1] count] == 2 && !modes[1][@"prompt"]);
+    pass("mode discovery sorts names, excludes meetings and malformed files, discards prompts");
+    assert([modeURL(modes[1][@"key"]).absoluteString isEqual:
+            @"superwhisper://mode?key=a%20%26%2B%23%3F%3D%2F%E5%AD%97"]);
+    pass("mode key is a single percent-encoded query value");
+    NSString *link = [root stringByAppendingString:@"-link"];
+    assert([fm createSymbolicLinkAtPath:link withDestinationPath:root error:NULL]);
+    assert(!readModes(link));
+    assert([fm removeItemAtPath:link error:NULL]);
+    assert([fm removeItemAtPath:root error:NULL]);
+    pass("missing and symlinked mode directories are skipped");
+}
+
 // No NSApplication, hardware, privacy checks, Launch Services or real URLs.
 @interface Fixture : AppDelegate
 @property int calls;
@@ -110,6 +167,8 @@ static void checkTaps(void) {
 int main(void) {
     @autoreleasepool {
         checkTaps();
+        checkInputs();
+        checkModes();
         Fixture *app = [Fixture new];
         app.activeDevice = (IOHIDDeviceRef)&receiver;
         double t = seconds(mach_absolute_time()) + 10;
@@ -164,6 +223,21 @@ int main(void) {
             [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
         assert(app.failed && !app.inFlight && app.calls == 4);
         pass("a missing receiving application cannot be reported as delivered");
+
+        NSMenuItem *mode = [NSMenuItem new];
+        mode.representedObject = @"a&b";
+        [app selectMode:mode];
+        assert(app.calls == 5 && [app.route isEqual:@"superwhisper://mode?key=a%26b"]);
+        [app complete:YES];
+        [app pressAt:t+8];
+        assert(app.calls == 6 && [app.route isEqual:@"superwhisper://record"]);
+        [app complete:YES];
+        pass("explicit mode request goes to Superwhisper, next tap only toggles");
+        [app toggleTest];
+        [app selectMode:mode];
+        [app openSettings];
+        assert(app.calls == 6);
+        pass("test mode blocks mode and settings commands");
 
         printf("%d passed\n", passed);
     }
