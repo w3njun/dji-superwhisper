@@ -2,28 +2,30 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-APP="/Applications/DJIWispr.app"
-BUILD_APP="build/DJIWispr.app"
-
-rm -rf "$BUILD_APP"
-mkdir -p "$BUILD_APP/Contents/MacOS"
-
-clang -fobjc-arc -O2 -Wall \
-  -framework Cocoa \
-  -framework ApplicationServices \
-  -framework IOKit \
-  DJIWispr.m -o "$BUILD_APP/Contents/MacOS/DJIWispr"
-
-cp Info.plist "$BUILD_APP/Contents/Info.plist"
-codesign --force --sign - --timestamp=none "$BUILD_APP"
-codesign --verify --deep --strict "$BUILD_APP"
-
-if [[ "${1:-}" == "--install" ]]; then
-  pkill -x DJIWispr 2>/dev/null || true
-  rm -rf "$APP"
-  cp -R "$BUILD_APP" "$APP"
-  echo "Installed $APP"
-  open "$APP"
-else
-  echo "Built $BUILD_APP (run ./build.sh --install to install and launch)"
+if (( $# )); then
+  echo "Usage: ./build.sh (local build only)" >&2
+  exit 2
 fi
+
+app="build/DJI Superwhisper.app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+clang -mmacosx-version-min=14.0 -fobjc-arc -O2 -Wall -Werror \
+  -framework Cocoa -framework IOKit DJISuperwhisper.m \
+  -o "$app/Contents/MacOS/DJISuperwhisper"
+cp Info.plist "$app/Contents/Info.plist"
+icons="build/AppIcon.iconset"
+mkdir -p "$icons"
+for size in 16 32 128 256 512; do
+  for scale in 1 2; do
+    pixels=$((size * scale))
+    suffix=""
+    if [[ $scale == 2 ]]; then suffix="@2x"; fi
+    sips -s format png -z "$pixels" "$pixels" Sources/AppIcon.svg \
+      --out "$icons/icon_${size}x${size}${suffix}.png" >/dev/null
+  done
+done
+iconutil -c icns "$icons" -o "$app/Contents/Resources/AppIcon.icns"
+cp LICENSE "$app/Contents/Resources/LICENSE.txt"
+codesign --force --sign - --timestamp=none "$app"
+codesign --verify --deep --strict "$app"
+echo "Built $app"

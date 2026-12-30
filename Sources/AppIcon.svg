@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="shell" x2="0" y2="1">
+      <stop stop-color="#464851"/><stop offset=".5" stop-color="#202229"/><stop offset="1" stop-color="#0c0d11"/>
+    </linearGradient>
+    <linearGradient id="edge" x2="0" y2="1">
+      <stop stop-color="#787b81"/><stop offset=".6" stop-color="#202127"/><stop offset="1" stop-color="#36363c"/>
+    </linearGradient>
+    <linearGradient id="metal" x2="0" y2="1">
+      <stop stop-color="#fff"/><stop offset="1" stop-color="#c8cbd2"/>
+    </linearGradient>
+    <linearGradient id="signal" x2="0" y2="1">
+      <stop stop-color="#ffb557"/><stop offset="1" stop-color="#ff5a1f"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="104" width="824" height="824" rx="184" fill="#05050b"/>
+  <rect x="102" y="99" width="820" height="820" rx="182" fill="url(#shell)" stroke="url(#edge)" stroke-width="6"/>
+  <g fill="url(#metal)">
+    <rect x="230" y="448" width="76" height="128" rx="38"/>
+    <rect x="352" y="338" width="76" height="348" rx="38"/>
+    <rect x="594" y="376" width="76" height="272" rx="38"/>
+    <rect x="716" y="444" width="76" height="136" rx="38"/>
+  </g>
+  <rect x="473" y="258" width="78" height="508" rx="39" fill="url(#signal)"/>
+</svg>

@@ -1,49 +1,48 @@
-# dji-wispr
+# DJI Superwhisper
 
-Press the button on your **DJI Mic Mini** transmitter to toggle **Wispr Flow** hands-free dictation on macOS.
+Tap the pairing button on a DJI Mic Mini transmitter, speak, then tap again. Superwhisper transcribes your speech and pastes it where your cursor is. This macOS menu bar app connects the button to Superwhisper. It needs no virtual audio driver.
 
-One Objective-C file (~360 lines). No virtual audio driver, no reboot, no Xcode or SwiftPM required.
+**Select Wireless Mic Rx inside Superwhisper.** Superwhisper can stay pinned to a different microphone even when Wireless Mic Rx is the macOS default.
 
-## Why this exists
+## Build locally
 
-If you plug the DJI Mic Mini **USB-C receiver** (`Wireless Mic Rx`, `0x2CA3:0x4011`) into your Mac, macOS already sees it as a native 48 kHz USB microphone that Wispr Flow uses directly. You only need to catch the receiver's shutter-click HID event (`0xE9` / `0xEA`) so it toggles Wispr Flow instead of changing your Mac volume.
-
-## Requirements
-
-- macOS 14 or later (Apple Silicon or Intel)
-- DJI Mic Mini paired to its USB-C receiver (`2CA3:4011`)
-- Xcode Command Line Tools (`xcode-select --install` for `clang`)
-- Wispr Flow with a hands-free toggle shortcut (default here: `⌥ Space`)
-
-## Install
+Use macOS 14 or later, Xcode Command Line Tools, [Superwhisper](https://superwhisper.com/) and a DJI Mic Mini paired to its USB-C receiver (`2CA3:4011`). Bluetooth alone won't work.
 
 ```sh
-git clone https://github.com/phuaky/dji-wispr.git
-cd dji-wispr
-./build.sh --install
+git clone https://github.com/w3njun/dji-superwhisper.git
+cd dji-superwhisper
+./test.sh
+./build.sh
 ```
 
-This compiles `DJIWispr.m`, creates `/Applications/DJIWispr.app`, ad-hoc signs it, and launches it in your menu bar.
+The tests replay synthetic button events and use a fake workspace. They need no hardware or permissions, open no apps and make no recordings.
 
-## Setup
+The build creates and verifies an ad-hoc signed `build/DJI Superwhisper.app`. It doesn't install, launch or replace an app in Applications. Move the bundle to your preferred location before opening it and granting permission.
 
-1. Click the menu bar icon and select **Grant Input Monitoring...**, then enable **DJIWispr**. (Relaunch if macOS prompts.)
-2. Click the menu bar icon and select **Grant Accessibility...**, then enable **DJIWispr**.
-3. Under **Hands-Free Shortcut**, match your Wispr Flow hands-free toggle shortcut (`⌥ Space`, `⌃⌥ Space`, `⌃⌥ D`, or `⌘⇧ Space`).
-4. Click **Test Wispr Toggle** to verify, then press the linking button on your DJI Mic Mini transmitter.
+## First use
 
-Press once to start dictating. Press again to stop and transcribe.
+1. Plug in the receiver. Quit other apps that control its button, including DJIWispr. Open **DJI Superwhisper**.
+2. From the menu bar icon choose **Open Input Monitoring…** and enable **DJI Superwhisper**. Relaunch if macOS asks. After rebuilding, you may need to grant access again.
+3. When the menu shows **Wireless Mic Rx connected**, choose **Test Button Without Recording**. Tap the pairing button and check for **Tap detected · No toggle sent**. Choose **End Button Test** to enable dictation.
+4. Choose **Superwhisper Settings…**. Under **Sound**, select **Wireless Mic Rx**. Enable [Paste result text](https://superwhisper.com/docs/get-started/settings-advanced#paste-result-text) and complete Superwhisper's own permissions setup.
+5. Put the cursor in an editable text field. Tap once, check Superwhisper's overlay, speak and tap again. Keep the field focused until the text appears. The helper never presses Return.
 
-## Notes
+**Toggle sent** means macOS accepted the handoff. Check Superwhisper's overlay for recording state. If a handoff fails, open Superwhisper and check its state before tapping again. The helper never retries a toggle automatically.
 
-- **Why hands-free toggle instead of press-and-hold?** On the DJI Mic Mini transmitter, holding the linking button (~2 s) triggers pairing mode and holding the power button (~2 s) powers off the mic. Single-press toggle works for both short replies and long dictations with zero tap-wait delay.
-- **Volume keys stay untouched:** `DJIWispr` seizes only the `0x2CA3:0x4011` USB Consumer Control interface. Your Mac keyboard volume keys work normally.
-- **Privacy:** No network access, no audio capture, no clipboard or text-field reading.
+For **live text while you speak**, use Superwhisper Pro with a [Realtime-capable model](https://superwhisper.com/docs/common-issues/realtime) such as Parakeet, turn on Realtime in your mode and expand the recording window. The preview appears in Superwhisper. The final text goes to the focused field when you stop.
+
+To start in button test mode, quit the helper and run `open "/Applications/DJI Superwhisper.app" --args --test-button`. This applies to that launch only.
+
+## Button behavior and privacy
+
+- Use short taps. Holding the button can put the mic into pairing mode. The helper waits for release, rejects holds of 800 ms or longer and ignores presses beginning within 500 ms of a recognized release.
+- Only the matching USB Consumer Control interface is claimed. Its volume-up and volume-down events (`E9` and `EA`) count as one button. Keyboard volume keys remain available.
+- **Pause Button** releases the interface. **Resume Button** starts listening again. Reconnecting the receiver resets any unfinished press. Pausing, testing or quitting the helper doesn't stop an existing Superwhisper recording.
+- The helper uses Input Monitoring only. It sends [`superwhisper://record`](https://superwhisper.com/docs/modes/switching-modes#deep-links) directly to `com.superduper.superwhisper` without requesting activation. The Settings menu item opens `superwhisper://settings` in the foreground.
+- The helper doesn't generate keystrokes, request Accessibility, access audio or the clipboard, read text fields or send network requests. Superwhisper handles audio, transcription, overlay and paste according to its own settings. Cloud models may send audio to a provider.
 
 ## Credits
 
-Inspired by [Misakago/dji-vibe-mic](https://github.com/Misakago/dji-vibe-mic) (which tackles full dongle-free Bluetooth LC3 decoding + a CoreAudio HAL driver), [shaanguan/mickey](https://github.com/shaanguan/mickey), and [josh-vincent/dji-mic-mini](https://github.com/josh-vincent/dji-mic-mini).
+Adapted from [Phua Kuan Yu (@phuaky) · dji-wispr](https://github.com/phuaky/dji-wispr). Inspired by [Yang Xiao (@Misakago) · dji-vibe-mic](https://github.com/Misakago/dji-vibe-mic), [shaanguan/mickey](https://github.com/shaanguan/mickey) and [josh-vincent/dji-mic-mini](https://github.com/josh-vincent/dji-mic-mini).
 
-## License
-
-MIT. See [LICENSE](LICENSE).
+[MIT License](LICENSE) · Copyright (c) 2026 Phua Kuan Yu
