@@ -7,7 +7,7 @@
 #import "Sources/Modes.h"
 #import "Sources/Menu.h"
 
-static NSString *const superwhisperID = @"com.superduper.superwhisper";
+#import "Sources/Send.h"
 
 static double seconds(uint64_t ticks) {
     static mach_timebase_info_data_t scale;
@@ -17,6 +17,7 @@ static double seconds(uint64_t ticks) {
 
 @interface AppDelegate : NSObject <NSApplicationDelegate, NSMenuDelegate> {
     Tap tap;
+    AXObserverRef focusObserver;
 }
 @property (strong) NSStatusItem *statusItem;
 @property (strong) NSMenuItem *statusLine, *detailLine, *permissionItem, *pauseItem, *testItem, *settingsItem;
@@ -34,6 +35,14 @@ static double seconds(uint64_t ticks) {
 @property (nonatomic, assign) IOHIDDeviceRef activeDevice;
 @property BOOL paused, testing, inFlight, failed;
 @property (copy) NSString *message;
+@property (strong) NSMenuItem *finishItem, *reviewItem;
+@property BOOL finishEnabled, reviewEnabled, canPair;
+@property double pendingUntil, reviewUntil;
+@property NSUInteger gesture;
+@property (strong) SendContext *first, *review;
+- (NSUserDefaults *)options;
+- (void)cancelGesture;
+- (void)focusChanged;
 - (void)refreshUI;
 - (void)handleDevice:(IOHIDDeviceRef)device page:(uint32_t)page usage:(uint32_t)usage
                value:(long)value stamp:(double)stamp now:(double)now;
@@ -71,12 +80,154 @@ static void input(void *ctx, IOReturn result, void *sender, IOHIDValueRef value)
                 stamp:seconds(IOHIDValueGetTimeStamp(value)) now:seconds(mach_absolute_time())];
 }
 
+static void changedFocus(AXObserverRef observer, AXUIElementRef element, CFStringRef notification, void *ctx) {
+    [(__bridge AppDelegate *)ctx focusChanged];
+}
+
 @implementation AppDelegate
+
+- (double)now { return seconds(mach_absolute_time()); }
+
+- (void)stopWatching {
+    if (!self.live) return;
+    [self.workspace.notificationCenter removeObserver:self name:NSWorkspaceDidActivateApplicationNotification object:nil];
+    [self.workspace.notificationCenter removeObserver:self name:NSWorkspaceWillSleepNotification object:nil];
+    if (focusObserver) {
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(focusObserver), kCFRunLoopCommonModes);
+        CFRelease(focusObserver);
+        focusObserver = NULL;
+    }
+}
+
+- (void)watchFocus:(SendContext *)context {
+    if (!self.live) return;
+    [self stopWatching];
+    [self.workspace.notificationCenter addObserver:self selector:@selector(activationChanged:)
+        name:NSWorkspaceDidActivateApplicationNotification object:nil];
+    [self.workspace.notificationCenter addObserver:self selector:@selector(activationChanged:)
+        name:NSWorkspaceWillSleepNotification object:nil];
+    if (!context.composer || AXObserverCreate(context.pid, changedFocus, &focusObserver)) return;
+    AXUIElementRef app = AXUIElementCreateApplication(context.pid);
+    if (app) {
+        AXObserverAddNotification(focusObserver, app, kAXFocusedUIElementChangedNotification, (__bridge void *)self);
+        AXObserverAddNotification(focusObserver, app, kAXFocusedWindowChangedNotification, (__bridge void *)self);
+        CFRelease(app);
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(focusObserver), kCFRunLoopCommonModes);
+    }
+}
+
+- (void)activationChanged:(NSNotification *)note { [self focusChanged]; }
+
+- (void)cancelGesture {
+    self.gesture++;
+    self.pendingUntil = self.reviewUntil = 0;
+    self.first = self.review = nil;
+    [self stopWatching];
+    tap.down = 0;
+    tap.latest = fmax(tap.latest, self.now);
+}
+
+- (void)receipt:(NSString *)message {
+    NSUInteger command = ++self.commandNumber;
+    self.message = message;
+    self.failed = NO;
+    [self refreshUI];
+    if (self.live && !self.testing) [self after:8 run:^{
+        if (self.commandNumber == command && !self.testing) {
+            self.message = nil;
+            [self refreshUI];
+        }
+    }];
+}
+
+- (void)focusChanged {
+    if (!self.first && !self.review) return;
+    [self cancelGesture];
+    [self receipt:@"Focus changed · Check Superwhisper"];
+}
+
+- (SendContext *)context { return readContext(self.workspace, self.finishEnabled); }
+- (BOOL)deliverFinish:(BOOL)finish pid:(pid_t)pid { return postSend(self.workspace, finish, pid); }
+- (void)after:(double)delay run:(dispatch_block_t)block {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), block);
+}
+
+- (void)doubleTap {
+    SendContext *first = self.first, *review = self.review;
+    double expiry = self.reviewUntil, deadline = self.pendingUntil;
+    [self cancelGesture]; // consume even if the second check or event creation fails
+    SendContext *last = self.context;
+    BOOL finish = first.capture == CaptureActive;
+    NSString *reason = first.blockReason ?: last.blockReason;
+    if (!reason && (!sameChat(first, last) || first.capture != last.capture ||
+        last.capture == CaptureUnknown || self.now > deadline + 0.12))
+        reason = @"Check chat and Superwhisper";
+    if (!reason && finish) {
+        if (!self.finishEnabled) reason = @"Finish & Send is off";
+        else if (!first.shortcut || !last.shortcut) reason = @"Set Send to ⌃⌥⌘S";
+    } else if (!reason) {
+        if (!self.reviewEnabled) reason = @"Send After Review is off";
+        else if (!sameChat(review, last) || self.now >= expiry)
+            reason = @"Stop with a single tap first";
+        else if (!last.characters || first.characters != last.characters || last.characters == review.characters)
+            reason = @"Check pasted text · Send manually";
+    }
+    if (!reason && (![self hasInputMonitoring] || ![self deliverFinish:finish pid:last.pid]))
+        reason = @"Check permissions and keyboard";
+    [self receipt:reason ?: (finish ? @"Send shortcut posted · Check T3" : @"Return posted · Check T3")];
+}
+
+- (void)singleTap:(NSUInteger)gesture {
+    if (gesture != self.gesture || !self.pendingUntil) return;
+    double deadline = self.pendingUntil;
+    SendContext *first = self.first;
+    self.pendingUntil = 0;
+    self.first = self.review = nil;
+    self.reviewUntil = 0;
+    [self stopWatching];
+    if (self.paused || self.inFlight || self.testing || !self.activeDevice || ![self hasInputMonitoring]) {
+        [self cancelGesture];
+        return;
+    }
+    SendContext *last = self.context;
+    if (tap.down || self.now > deadline + 0.12 || (first.access && !last.access) || !sameFocus(first, last)) {
+        [self cancelGesture];
+        [self receipt:@"Tap cancelled · Try again"];
+        return;
+    }
+    // Hold a pre-paste baseline only for this command. It is armed by its
+    // successful completion, and only if no cancellation intervened.
+    if (self.reviewEnabled && sameChat(first, last) &&
+        first.capture == CaptureActive && last.capture == CaptureActive) {
+        self.review = last;
+        [self watchFocus:last];
+    }
+    [self sendToSuperwhisper:NO];
+}
+
+- (void)completeStop:(BOOL)success {
+    if (!self.review) return;
+    if (!success || ![self hasInputMonitoring] || !sameChat(self.review, self.context)) {
+        [self cancelGesture];
+        return;
+    }
+    self.reviewUntil = self.now + 30;
+    SendContext *armed = self.review;
+    [self after:30 run:^{
+        if (self.review == armed) {
+            self.review = nil;
+            self.reviewUntil = 0;
+            if (!self.first) [self stopWatching];
+        }
+    }];
+}
 
 - (void)setActiveDevice:(IOHIDDeviceRef)device {
     if (_activeDevice != device && !self.inFlight && !self.failed) self.message = nil;
+    [self cancelGesture];
     _activeDevice = device;
-    resetTap(&tap, device, seconds(mach_absolute_time()));
+    resetTap(&tap, device, self.now);
 }
 
 - (BOOL)hasInputMonitoring {
@@ -139,9 +290,11 @@ static void input(void *ctx, IOReturn result, void *sender, IOHIDValueRef value)
     BOOL settings = [url.host isEqual:@"settings"];
     BOOL mode = [url.host isEqual:@"mode"];
     if (!url || self.inFlight || self.testing || (!settings && !mode && self.paused)) return;
+    if (settings || mode || self.pendingUntil) [self cancelGesture];
     NSURL *target = self.targetURL;
     if (self.live) self.installedURL = target;
     if (!target) {
+        [self cancelGesture];
         self.failed = YES;
         self.message = nil;
         [self refreshUI];
@@ -163,8 +316,9 @@ static void input(void *ctx, IOReturn result, void *sender, IOHIDValueRef value)
             self.inFlight = NO;
             // Discard queued events without shortening the repeat guard.
             tap.down = 0;
-            tap.latest = seconds(mach_absolute_time());
+            tap.latest = fmax(tap.latest, self.now);
             self.failed = error || ![app.bundleIdentifier isEqualToString:superwhisperID];
+            if (self.review) [self completeStop:!self.failed && self.review.whisperPID == app.processIdentifier];
             if (self.failed) self.message = @"Check Superwhisper before trying again";
             else {
                 self.message = settings ? nil : mode ? @"Mode request sent" : @"Toggle sent · Check Superwhisper";
@@ -183,17 +337,82 @@ static void input(void *ctx, IOReturn result, void *sender, IOHIDValueRef value)
 
 - (void)handleDevice:(IOHIDDeviceRef)device page:(uint32_t)page usage:(uint32_t)usage
                value:(long)value stamp:(double)stamp now:(double)now {
-    if (self.paused || self.inFlight ||
-        !acceptValue(&tap, device, page, usage, value, stamp, now)) return;
-    if (self.testing) {
-        self.message = @"Tap detected · No toggle sent";
-        [self refreshUI];
-    } else if ([self hasInputMonitoring]) {
-        [self sendToSuperwhisper:NO];
-    } else {
+    if (self.paused || self.inFlight) return;
+    BOOL pairing = self.testing || self.finishEnabled || self.reviewEnabled;
+    Press press = readPress(&tap, device, page, usage, value, stamp, now, pairing,
+                            self.pendingUntil > 0);
+    if (press == DoublePress && !self.canPair) press = InvalidPress;
+    if (press == NoPress) return;
+    if (press == InvalidPress) {
+        if (pairing && (self.pendingUntil || self.review)) {
+            [self cancelGesture];
+            [self receipt:@"Tap cancelled · Try again"];
+        }
+        return;
+    }
+    if (![self hasInputMonitoring]) {
         [self stopHID];
         [self refreshUI];
+        return;
     }
+    if (!pairing) {
+        [self sendToSuperwhisper:NO];
+        return;
+    }
+    if (press == DoublePress) {
+        if (self.testing) {
+            self.pendingUntil = 0;
+            [self receipt:@"Double tap detected · No toggle sent"];
+        } else [self doubleTap];
+        return;
+    }
+    if (stamp - tap.start < 0.01) {
+        [self cancelGesture];
+        [self receipt:@"Press briefly, then release"];
+        return;
+    }
+    self.canPair = stamp - tap.start <= 0.3;
+    self.pendingUntil = stamp + pairWindow;
+    if (self.testing) {
+        [self receipt:@"Tap detected · No toggle sent"];
+        return;
+    }
+    NSUInteger gesture = ++self.gesture;
+    self.first = self.context;
+    [self watchFocus:self.first];
+    [self after:fmax(0, self.pendingUntil - self.now) run:^{ [self singleTap:gesture]; }];
+}
+
+- (void)loadOptions:(NSUserDefaults *)defaults {
+    self.finishEnabled = [defaults boolForKey:finishKey];
+    self.reviewEnabled = [defaults boolForKey:reviewKey];
+}
+
+- (void)changeOption:(NSMenuItem *)sender {
+    [self cancelGesture];
+    NSString *key = sender.representedObject;
+    NSUserDefaults *defaults = self.options;
+    [defaults setBool:![defaults boolForKey:key] forKey:key];
+    [self loadOptions:defaults];
+    self.message = nil;
+    [self refreshUI];
+}
+
+- (NSUserDefaults *)options { return NSUserDefaults.standardUserDefaults; }
+
+- (void)openAccessibility {
+    [self cancelGesture];
+    [self.workspace openURL:[NSURL URLWithString:
+        @"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]];
+}
+
+- (void)doubleSetup {
+    [self cancelGesture];
+    showInfo(@"Double Tap in T3 Code",
+        @"Use Test Button first. Some Mini firmware uses a double tap to switch connections. Leave both options off if the receiver misses taps.\n\n"
+        @"On macOS 14.2 or later, choose Open Accessibility and allow DJI Superwhisper. Focus your T3 chat and release modifier keys. Single taps wait 0.4 seconds.\n\n"
+        @"Finish & Send during dictation requires Superwhisper 3.4+ and Settings → Shortcuts → Send set to ⌃⌥⌘S. Superwhisper pastes and sends without review.\n\n"
+        @"Send After Review posts Return. Stop with one tap, check the paste, then double tap within 30 seconds in the same chat.");
 }
 
 - (NSMenu *)buildMenu {
@@ -208,6 +427,21 @@ static void input(void *ctx, IOReturn result, void *sender, IOHIDValueRef value)
     [menu addItem:NSMenuItem.separatorItem];
     self.testItem = addRow(menu, self, @"Test Button", @"button.programmable", @selector(toggleTest), @"t");
     self.testItem.toolTip = @"Check the pairing button without recording";
+    NSMenuItem *doubleItem = addRow(menu, self, @"Double Tap", @"hand.tap", NULL, @"");
+    NSMenu *actions = [NSMenu new];
+    doubleItem.submenu = actions;
+    doubleItem.enabled = YES;
+    actions.autoenablesItems = NO;
+    [actions addItem:[NSMenuItem sectionHeaderWithTitle:@"T3 Code chat only"]];
+    self.finishItem = addRow(actions, self, @"Finish & Send", nil, @selector(changeOption:), @"");
+    self.finishItem.representedObject = finishKey;
+    self.finishItem.toolTip = @"While dictating, double tap to paste and send without review";
+    self.reviewItem = addRow(actions, self, @"Send After Review", nil, @selector(changeOption:), @"");
+    self.reviewItem.representedObject = reviewKey;
+    self.reviewItem.toolTip = @"Stop with one tap. Review the pasted text, then double tap within 30 seconds.";
+    [actions addItem:NSMenuItem.separatorItem];
+    addRow(actions, self, @"Set Up Double Tap…", @"info.circle", @selector(doubleSetup), @"");
+    addRow(actions, self, @"Open Accessibility…", @"lock.shield", @selector(openAccessibility), @"");
     self.pauseItem = addRow(menu, self, @"Pause Button", @"pause", @selector(togglePause), @"p");
     self.retryItem = addRow(menu, self, @"Retry Connection", @"arrow.clockwise", @selector(retry), @"r");
     [menu addItem:NSMenuItem.separatorItem];
@@ -228,7 +462,7 @@ static void input(void *ctx, IOReturn result, void *sender, IOHIDValueRef value)
     BOOL installed = (self.live ? self.installedURL : self.targetURL) != nil;
     if (installed && !self.message && self.failed) self.failed = NO;
     NSString *icon = @"transmitter";
-    NSString *status = @"Wireless Mic Rx · Connected";
+    NSString *status = @"USB receiver connected";
     NSString *detail;
     switch (self.inputState) {
         case InputReceiver: detail = @"Input · Wireless Mic Rx"; break;
@@ -250,7 +484,7 @@ static void input(void *ctx, IOReturn result, void *sender, IOHIDValueRef value)
         detail = @"Quit other button apps";
     } else if (!self.activeDevice) {
         icon = @"mic.slash";
-        status = @"Wireless Mic Rx · Offline";
+        status = @"USB receiver offline";
         detail = @"Connect the USB-C receiver";
     } else if (self.testing) {
         icon = @"checkmark.circle";
@@ -262,10 +496,20 @@ static void input(void *ctx, IOReturn result, void *sender, IOHIDValueRef value)
     } else {
         if (self.inputState == InputMismatch || self.inputState == InputUnavailable)
             icon = @"exclamationmark.triangle";
-        if (self.message && self.inputState == InputReceiver) detail = self.message;
+        if (self.message && (self.inputState == InputReceiver || self.finishEnabled || self.reviewEnabled)) detail = self.message;
     }
+    if (self.finishItem.state != self.finishEnabled) self.finishItem.state = self.finishEnabled;
+    if (self.reviewItem.state != self.reviewEnabled) self.reviewItem.state = self.reviewEnabled;
     setTitle(self.statusLine, status);
     setTitle(self.detailLine, detail);
+    BOOL canInspect = self.activeDevice && permitted && installed && !self.inFlight &&
+                      !self.failed && !self.paused && !self.testing && !self.message;
+    if (canInspect != self.detailLine.enabled) {
+        self.detailLine.action = canInspect ? @selector(openSettings) : NULL;
+        self.detailLine.image = canInspect ? symbol(@"mic") : nil;
+        self.detailLine.toolTip = canInspect ? @"Check the microphone in Superwhisper Settings → Sound" : nil;
+        self.detailLine.enabled = canInspect;
+    }
     setHidden(self.permissionItem, permitted);
     NSString *pause = self.paused ? @"Resume Button" : @"Pause Button";
     if (![self.pauseItem.title isEqual:pause]) {
@@ -309,7 +553,7 @@ static void input(void *ctx, IOReturn result, void *sender, IOHIDValueRef value)
 - (void)setupRules {
     NSAlert *alert = [NSAlert new];
     alert.messageText = @"Choose a mode for each app";
-    alert.informativeText = @"In Superwhisper Settings, open Modes and edit a mode. Under “Activate for apps”, add the apps that should use it. Superwhisper applies these rules when you dictate.";
+    alert.informativeText = @"In Superwhisper, open Dictate and choose a mode. Under “Activate for apps”, add the apps or websites where you want to use it. Superwhisper switches modes when you dictate.";
     [alert addButtonWithTitle:@"Open Settings"];
     [alert addButtonWithTitle:@"Cancel"];
     [NSApp activate];
@@ -424,10 +668,10 @@ static void input(void *ctx, IOReturn result, void *sender, IOHIDValueRef value)
 }
 
 - (void)toggleTest {
+    [self cancelGesture];
     self.testing = !self.testing;
     self.message = nil;
     self.failed = NO;
-    resetTap(&tap, self.activeDevice, seconds(mach_absolute_time()));
     [self refreshUI];
 }
 
@@ -443,6 +687,7 @@ static void input(void *ctx, IOReturn result, void *sender, IOHIDValueRef value)
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
+    [self loadOptions:self.options];
     self.live = YES;
     [self checkEnvironmentIncludingModes:YES];
     self.testing = [NSProcessInfo.processInfo.arguments containsObject:@"--test-button"];

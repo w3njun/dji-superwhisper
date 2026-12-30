@@ -74,6 +74,10 @@ static void checkInputs(void) {
     assert(inputState(devices, @"rx", @YES, @"other") == InputReceiver);
     assert(inputState(devices, @"other", @YES, @"rx") == InputMismatch);
     pass("use-default follows macOS even with a stale pinned UID");
+    NSDictionary *twins = @{@"a": @"Wireless Mic Rx", @"b": @"wireless mic rx"};
+    assert(inputState(twins, @"a", @YES, nil) == InputUnknown);
+    assert(inputState(twins, @"a", @NO, @"b") == InputUnknown);
+    pass("two matching receiver names cannot identify the connected button");
     assert(inputState(devices, @"rx", @NO, @"disconnected") == InputUnavailable);
     assert(inputState(devices, nil, @YES, @"rx") == InputUnavailable);
     pass("disconnected pin or absent default is unavailable");
@@ -134,6 +138,7 @@ static void checkModes(void) {
 - (void)refreshUI {}
 - (BOOL)hasInputMonitoring { return YES; }
 - (NSWorkspace *)workspace { return (NSWorkspace *)self; }
+- (pid_t)processIdentifier { return 456; }
 - (NSString *)bundleIdentifier { return @"com.superduper.superwhisper"; }
 - (NSURL *)URLForApplicationWithBundleIdentifier:(NSString *)identifier {
     assert([identifier isEqualToString:@"com.superduper.superwhisper"]);
@@ -164,9 +169,12 @@ static void checkModes(void) {
 }
 @end
 
+#import "DoubleTap.h"
+
 int main(void) {
     @autoreleasepool {
         checkTaps();
+        checkDoubleTap();
         checkInputs();
         checkModes();
         Fixture *app = [Fixture new];

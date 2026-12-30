@@ -16,7 +16,12 @@ static InputState inputState(NSDictionary *inputs, NSString *defaultUID, id useD
     NSString *name = uid ? inputs[uid] : nil;
     if (!name) return InputUnavailable;
     if (!name.length) return InputUnknown;
-    return [name caseInsensitiveCompare:@"Wireless Mic Rx"] == NSOrderedSame ? InputReceiver : InputMismatch;
+    if ([name caseInsensitiveCompare:@"Wireless Mic Rx"] != NSOrderedSame) return InputMismatch;
+    // The USB button does not identify which of two identical audio inputs it belongs to.
+    for (NSString *other in inputs)
+        if (![other isEqual:uid] && [inputs[other] caseInsensitiveCompare:name] == NSOrderedSame)
+            return InputUnknown;
+    return InputReceiver;
 }
 
 static NSString *deviceString(AudioDeviceID device, AudioObjectPropertySelector selector) {
@@ -45,6 +50,7 @@ static InputState checkInput(NSString *bundleID) {
     AudioObjectPropertyAddress streams = { kAudioDevicePropertyStreams,
         kAudioObjectPropertyScopeInput, kAudioObjectPropertyElementMain };
     BOOL incomplete = NO;
+    AudioDeviceID receiver = kAudioObjectUnknown;
     for (NSUInteger i = 0; i < size / sizeof(AudioDeviceID); i++) {
         UInt32 bytes = 0;
         if (AudioObjectGetPropertyDataSize(devices[i], &streams, 0, NULL, &bytes)) {
@@ -53,8 +59,10 @@ static InputState checkInput(NSString *bundleID) {
         }
         if (!bytes) continue;
         NSString *uid = deviceString(devices[i], kAudioDevicePropertyDeviceUID);
-        if (uid.length) inputs[uid] = deviceString(devices[i], kAudioObjectPropertyName) ?: @"";
-        else incomplete = YES;
+        if (!uid.length) { incomplete = YES; continue; }
+        NSString *name = deviceString(devices[i], kAudioObjectPropertyName) ?: @"";
+        inputs[uid] = name;
+        if ([name caseInsensitiveCompare:@"Wireless Mic Rx"] == NSOrderedSame) receiver = devices[i];
     }
     NSString *defaultUID = nil;
     if ([useDefault isEqual:@YES]) {
@@ -68,5 +76,11 @@ static InputState checkInput(NSString *bundleID) {
         }
     }
     InputState state = inputState(inputs, defaultUID, useDefault, pin);
-    return incomplete && state == InputUnavailable ? InputUnknown : state;
+    if (state != InputReceiver) return incomplete && state == InputUnavailable ? InputUnknown : state;
+    // A virtual device can use the same display name.
+    UInt32 transport = 0;
+    size = sizeof(transport);
+    property.mSelector = kAudioDevicePropertyTransportType;
+    if (AudioObjectGetPropertyData(receiver, &property, 0, NULL, &size, &transport)) return InputUnknown;
+    return transport == kAudioDeviceTransportTypeUSB ? InputReceiver : InputMismatch;
 }

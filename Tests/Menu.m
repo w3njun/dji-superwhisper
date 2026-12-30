@@ -15,8 +15,12 @@
 @interface MenuFixture : AppDelegate
 @property int starts, stops;
 @property BOOL denied;
+@property (strong) NSMutableDictionary *saved;
 @end
 @implementation MenuFixture
+- (NSUserDefaults *)options { return (NSUserDefaults *)self; }
+- (BOOL)boolForKey:(NSString *)key { return [self.saved[key] boolValue]; }
+- (void)setBool:(BOOL)value forKey:(NSString *)key { self.saved[key] = @(value); }
 - (BOOL)hasInputMonitoring { return !self.denied; }
 - (void)startHID {
     if (self.hidManager) return;
@@ -53,13 +57,14 @@ int main(void) {
         [app toggleTest];
         assert(spy.writes == 1 && !app.settingsItem.enabled);
         puts("ok - identical refreshes leave the image alone and test mode changes it once");
-        assert(!app.modeItem.enabled && !app.settingsItem.enabled);
+        assert(!app.modeItem.enabled && !app.settingsItem.enabled && !app.detailLine.enabled);
         [app toggleTest];
         assert(app.modeItem.enabled && app.settingsItem.enabled);
         assert([app.detailLine.title containsString:@"Wireless Mic Rx"]);
         app.inputState = InputMismatch;
         [app refreshUI];
         assert([app.detailLine.title containsString:@"Different"]);
+        assert(app.detailLine.enabled && app.detailLine.action == @selector(openSettings));
         app.inputState = InputUnavailable;
         [app refreshUI];
         assert([app.detailLine.title containsString:@"unavailable"]);
@@ -88,6 +93,14 @@ int main(void) {
         assert(app.permissionItem.hidden && app.retryItem.enabled && app.testItem.enabled);
         puts("ok - permission loss and recovery without requesting access");
 
+        app.activeDevice = NULL;
+        [app refreshUI];
+        assert([app.statusLine.title containsString:@"offline"] && !app.paused && !app.detailLine.enabled);
+        app.activeDevice = (IOHIDDeviceRef)(__bridge void *)app;
+        [app refreshUI];
+        assert([app.statusLine.title containsString:@"connected"] && app.detailLine.enabled);
+        puts("ok - disconnected and paused states stay distinct and input settings recover");
+
         app.loginStatus = SMAppServiceStatusRequiresApproval;
         [app refreshUI];
         assert(app.loginItem.state == NSControlStateValueMixed && [app.loginItem.title containsString:@"Approve"]);
@@ -106,6 +119,22 @@ int main(void) {
         assert([rows[0] isKindOfClass:NSMenuItem.class] && [[rows[0] title] isEqual:@"Home"]);
         assert([[rows[1] representedObject] isEqual:@"notes"] && [rows[2] isSeparatorItem]);
         puts("ok - current modes take precedence over duplicate Documents keys");
-        puts("6 menu cases passed");
+        app.saved = [NSMutableDictionary dictionary];
+        NSMenuItem *doubleItem = [menu itemWithTitle:@"Double Tap"];
+        NSMenu *actions = doubleItem.submenu;
+        assert(doubleItem.enabled && actions && app.finishItem.enabled && app.reviewItem.enabled);
+        assert(!app.finishItem.state && !app.reviewItem.state);
+        assert([actions itemWithTitle:@"Set Up Double Tap…"].enabled);
+        assert([actions itemWithTitle:@"Open Accessibility…"].action == @selector(openAccessibility));
+        spy.writes = 0;
+        [actions performActionForItemAtIndex:[actions indexOfItem:app.finishItem]];
+        assert(app.finishItem.state && !app.reviewItem.state);
+        [actions performActionForItemAtIndex:[actions indexOfItem:app.reviewItem]];
+        assert(app.finishItem.state && app.reviewItem.state);
+        [actions performActionForItemAtIndex:[actions indexOfItem:app.finishItem]];
+        assert(!app.finishItem.state && app.reviewItem.state);
+        assert(!spy.writes && app.saved.count == 2 && menu.size.width < 480);
+        puts("ok - native Double Tap submenu toggles separate checkmarks without rewriting the icon");
+        puts("8 menu cases passed");
     }
 }
