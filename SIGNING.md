@@ -1,6 +1,6 @@
 # Local signing on macOS
 
-Run `./build.sh` for an ad hoc build. The script writes only the local candidate
+By default `./build.sh` uses ad hoc signing unless you configure this checkout. The script writes only the local candidate
 at `build/DJI Superwhisper.app` and never launches it or updates Applications.
 Ad hoc signatures can change with each rebuild. macOS may then stop recognizing
 a previously approved copy even when its bundle ID is unchanged.
@@ -9,16 +9,29 @@ a previously approved copy even when its bundle ID is unchanged.
 
 If you already have a valid code signing identity and its private key, obtain
 the certificate’s 40-character SHA-1 fingerprint from Keychain Access. Remove
-spaces and separators. Supply that exact fingerprint on every build. Replace
+spaces and separators. For a single build, supply the exact fingerprint. Replace
 the placeholder below before running the command.
 
 ```sh
 ./build.sh --sign '<40 hexadecimal digits>'
 ```
 
-Only this option lists valid code signing identities and requests use of your
-selected private key. macOS may prompt to authorize signing. The script creates
-no keys and saves no selection. It rejects missing, duplicate or invalid
+To remember the fingerprint for future builds in this checkout, run the following
+once, replacing the placeholder. This stores only the public certificate fingerprint
+in local Git configuration. It stays out of commits, other clones and source archives.
+
+```sh
+git config --local djisuperwhisper.signingIdentity '<40 hexadecimal digits>'
+./build.sh
+```
+
+An explicit `--sign` takes precedence for one build. To forget the local choice,
+run `git config --local --unset-all djisuperwhisper.signingIdentity`. The existing
+signed output still protects against accidental signer changes.
+
+Only builds with a configured or explicit identity list valid code signing
+identities and request use of the selected private key. macOS may prompt
+to authorize signing. The script creates no keys. It rejects missing, duplicate or invalid
 matches. It verifies the staged bundle strictly and checks the signing
 certificate against the fingerprint before replacing the previous app.
 Signing or verification failure stops the build without an ad hoc retry.
@@ -48,6 +61,6 @@ local workflow does not notarize the app or test permission retention.
 ## Offline checks
 
 Run `bash Tests/Signing.sh` from the project root. Expect
-`20 signing checks passed`. The suite uses a disposable directory and fake
+`27 signing checks passed`. The suite uses a disposable directory and fake
 compiler, icon and signing tools. It cleans up on exit. No Keychain or actual
 macOS trust decisions are exercised.

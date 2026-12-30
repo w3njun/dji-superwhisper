@@ -21,6 +21,15 @@ case ${0##*/} in
     if [[ $mode == move_error && $1 == build/.building/*.app ]]; then exit 1; fi
     exec real-mv "$@" ;;
   clang|iconutil|sips) echo fixture > "$app" ;;
+  git)
+    [[ "$*" == "config --local --no-includes --get-all djisuperwhisper.signingIdentity" ]] || exit 2
+    case $mode in
+      remember|missing) echo "$key" ;;
+      config_error) exit 128 ;;
+      malformed) echo "not-a-fingerprint" ;;
+      two_signers) echo "$key"; echo "$other" ;;
+      *) exit 1 ;;
+    esac ;;
   security)
     echo lookup >> calls
     [[ "$*" == "find-identity -v -p codesigning" ]] || exit 2
@@ -57,7 +66,7 @@ case ${0##*/} in
 esac
 MOCK
 chmod +x bin/mock
-for tool in mv security codesign clang sips iconutil; do ln -s mock "bin/$tool"; done
+for tool in mv security git codesign clang sips iconutil; do ln -s mock "bin/$tool"; done
 export PATH="$PWD/bin"
 export key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 export other=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB
@@ -93,7 +102,7 @@ check() {
     grep -q '^verify ' calls || fail
     grep -q '^Built ' log || fail
   fi
-  if [[ $# == 0 ]] && grep -q lookup calls; then fail; fi
+  if [[ $# == 0 && $mode != remember && $mode != missing ]] && grep -q lookup calls; then fail; fi
   count=$((count+1))
 }
 check downgrade "$key" refuse normal
@@ -112,4 +121,12 @@ check extra - refuse normal --sign "$key" extra
 for mode in missing duplicate lookup_error wrong sign_error verify_error move_error; do
   check "$mode" - refuse "$mode" --sign "$key"
 done
+mkdir .git
+check checkout_default absent - normal
+check configured_clean absent "$key" remember
+check configured_upgrade "$key" "$key" remember
+check configured_missing - refuse missing
+check bad_config - refuse malformed
+check config_io_error - refuse config_error
+check ambiguous_signers - refuse two_signers
 echo "$count signing checks passed"

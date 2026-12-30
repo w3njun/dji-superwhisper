@@ -7,6 +7,16 @@ fail() {
   exit 1
 }
 
+# Local Git configuration never travels in a clone or source archive.
+# Treat an unavailable configured identity exactly like a failed --sign.
+if (( $# == 0 )) && [[ -e .git ]]; then
+  if configured=$(git config --local --no-includes --get-all djisuperwhisper.signingIdentity); then
+    set -- --sign "$configured"
+  elif [[ $? != 1 ]]; then
+    fail "Cannot read local signing configuration. See SIGNING.md."
+  fi
+fi
+
 identity=-
 if (( $# )); then
   if [[ $# != 2 || $1 != --sign || ! $2 =~ ^[0-9a-fA-F]{40}$ ]]; then

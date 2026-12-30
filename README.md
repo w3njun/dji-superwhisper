@@ -17,7 +17,7 @@ cd dji-superwhisper
 
 The tests use synthetic button events, native AppKit controls, fake devices and a fake workspace. They need no hardware or privacy permissions, open no external apps and make no recordings. Run `./Tests/Signing.sh` to exercise the signing and recovery paths with disposable fixtures.
 
-By default the script uses ad hoc signing and verifies the resulting `build/DJI Superwhisper.app`. It leaves Applications untouched. Move the bundle to its permanent location before granting permissions. To reuse an existing signing identity across updates, see [Local signing](SIGNING.md). A first migration can require fresh approval.
+Without a configured signing identity the script uses ad hoc signing. It verifies the resulting `build/DJI Superwhisper.app`. It leaves Applications untouched. Move the bundle to its permanent location before granting permissions. To remember a signing identity locally across updates, see [Local signing](SIGNING.md). A first migration can require fresh approval.
 
 ## First use
 
@@ -64,8 +64,8 @@ The helper checks the front process, focused window and T3 chat field again befo
 ## Button behavior and privacy
 
 - Use short taps. Holding the button can put the mic into pairing mode. The helper waits for release, rejects holds of 800 ms or longer and normally ignores presses beginning within 500 ms of a recognized release. Practice and either double-tap option allow a second short press after an 80 ms gap, with both releases within 400 ms.
-- Only the matching USB Consumer Control interface is claimed. Its volume-up and volume-down events (`E9` and `EA`) count as one button. Keyboard volume keys remain available.
-- **Pause Button** releases the interface. **Resume Button** starts listening again. Reconnecting the receiver resets any unfinished press. Pausing, practicing or quitting the helper doesn't stop an existing Superwhisper recording.
+- Only the matching USB Consumer Control interface is claimed. Its volume-up and volume-down events (`E9` and `EA`) count as one button. Some receivers report a complete tap in just a few milliseconds. The helper checks the gap between taps to filter bounce. Keyboard volume keys remain available.
+- **Pause Button** releases the interface. **Resume Button** starts listening again. Reconnecting the receiver resets any unfinished press. If the receiver returns before macOS reports the old connection gone, the helper checks again automatically. Pausing, practicing or quitting the helper doesn't stop an existing Superwhisper recording.
 - The button requires Input Monitoring. The input check reads Core Audio device metadata and Superwhisper’s `useDefaultAudioDevice` and `selectedDeviceID` preferences. It sends [`superwhisper://record`](https://superwhisper.com/docs/modes/switching-modes#deep-links) directly to `com.superduper.superwhisper` without requesting activation. **Button → Superwhisper Settings…** opens `superwhisper://settings` in the foreground.
 - With both options off the helper never checks the front app, checks Accessibility or generates keystrokes. It never captures audio, reads text or clipboard contents, or sends network requests. Superwhisper handles audio, transcription, overlay and paste according to its own settings. Cloud models may send audio to a provider.
 
