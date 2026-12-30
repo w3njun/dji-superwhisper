@@ -78,6 +78,11 @@ static void matched(void *ctx, IOReturn result, void *sender, IOHIDDeviceRef dev
     if (!app.hidManager || app.paused || (sender != app.hidManager && sender != device)) return;
     if (result != kIOReturnSuccess) [app stopHID];
     else if (!app.activeDevice) app.activeDevice = device;
+    else if (app.activeDevice != device) {
+        // A replacement can match before the old device is removed. Cancel
+        // pending taps now and let the next inventory check pick one receiver.
+        app.activeDevice = NULL;
+    }
     [app refreshUI];
 }
 
@@ -422,12 +427,6 @@ static void changedFocus(AXObserverRef observer, AXUIElementRef element, CFStrin
         } else [self doubleTap];
         return;
     }
-    if (stamp - tap.start < 0.01) {
-        [self cancelGesture];
-        if (self.testing) [self practiceUSBReceipt:@"Press briefly, then release" verified:NO];
-        else [self receipt:@"Press briefly, then release"];
-        return;
-    }
     self.canPair = stamp - tap.start <= 0.3;
     self.pendingUntil = stamp + pairWindow;
     NSUInteger gesture = ++self.gesture;
@@ -741,7 +740,12 @@ static void changedFocus(AXObserverRef observer, AXUIElementRef element, CFStrin
         if (previous != self.usb) [self checkEnvironmentIncludingModes:YES];
     }
     if (self.paused || self.usb != SetupUSBDetected || ![self hasInputMonitoring]) [self stopHID];
-    else [self startHID];
+    else {
+        // A quick replug can leave a live manager with no matched device.
+        // Re-enumerate outside the HID callback, only for one verified receiver.
+        if (self.hidManager && !self.activeDevice) [self stopHID];
+        [self startHID];
+    }
     [self refreshUI];
 }
 

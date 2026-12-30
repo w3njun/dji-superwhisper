@@ -35,6 +35,12 @@
     if (finish) self.finishes++; else self.returns++;
     return !self.failDelivery;
 }
+- (void)pulseAt:(double)t width:(double)width {
+    self.clock = t;
+    [self handleDevice:self.activeDevice page:12 usage:0xe9 value:1 stamp:t now:t];
+    self.clock += width;
+    [self handleDevice:self.activeDevice page:12 usage:0xe9 value:0 stamp:self.clock now:self.clock];
+}
 - (void)tapAt:(double)t {
     self.clock = t + .05;
     [self pressAt:t];
@@ -101,6 +107,34 @@ static void checkDoubleTap(void) {
     assert(app.calls == 1 && !app.reads);
     pass("both off keeps immediate universal toggle, suppression and no focus checks");
 
+    for (double width = 0; width < 0.011; width += 0.001) {
+        app = fixture(NO, YES);
+        app.activeDevice = NULL;
+        app.activeDevice = (IOHIDDeviceRef)&other;
+        [app pulseAt:2 width:width];
+        [app pulseAt:2.025 width:width]; // contact bounce
+        assert(!app.calls && app.pendingUntil);
+        [app fire];
+        assert(app.calls == 1 && !app.finishes && !app.returns);
+        app.target = chat(CaptureIdle, 5);
+        [app complete:YES];
+        [app pulseAt:3 width:width]; [app pulseAt:3.2 width:width];
+        [app fire];
+        assert(app.calls == 1 && app.returns == 1 && !app.finishes);
+    }
+    pass("short pulses after replug toggle once and only a separate reviewed pair can send");
+
+    app = fixture(NO, YES);
+    app.target = chat(CaptureIdle, 5);
+    [app pulseAt:2 width:0.001]; [app pulseAt:2.2 width:0.001];
+    [app fire]; [app expectNone];
+    app = stopped();
+    [app pulseAt:3 width:0]; app.target.composer = @"elsewhere";
+    [app pulseAt:3.2 width:0]; [app fire];
+    assert(!app.returns && !app.finishes && app.calls == 1);
+    pass("short pairs never bypass review or changed-focus guards");
+
+    app = fixture(NO, NO);
     NSMenuItem *item = [NSMenuItem new];
     item.representedObject = finishKey;
     [app changeOption:item];

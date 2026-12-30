@@ -273,8 +273,17 @@ int main(void) {
         assert([waiting containsString:@"pairing button"]);
         [app simulateTap];
         assert([app.practiceReceipt.stringValue isEqual:waiting] && !app.pendingUntil && confirmation.hidden);
-        [app press:1 at:1.1]; [app press:0 at:1.105];
+        [app press:0 at:1.05];
         assert(confirmation.hidden && !app.pendingUntil && !app.usbStarted);
+        [app press:1 at:1.1]; [app press:0 at:1.105];
+        assert(!confirmation.hidden && app.pendingUntil && app.timer);
+        app.clock = 1.51;
+        app.timer();
+        assert(app.usbStarted && [app.practiceReceipt.stringValue containsString:@"stop"]);
+        app.usb = SetupUSBMissing; [app pollTick];
+        app.usb = SetupUSBDetected; [app pollTick];
+        assert(confirmation.hidden && !app.usbStarted);
+        puts("ok - a 5 ms USB pulse verifies Practice, an orphan release never does");
         [app press:1 at:2]; [app press:0 at:2.05];
         assert([app.practiceReceipt.stringValue containsString:@"Tap detected"] && app.timer && !confirmation.hidden);
         [app simulateTap];
@@ -338,7 +347,32 @@ int main(void) {
         [cli endPractice];
         assert(!cli.testing && !cli.pendingUntil);
         puts("ok - login event detection and --test-button receipt without a window");
-        puts("16 menu cases passed");
+        for (int order = 0; order < 3; order++) {
+            MenuFixture *plug = [MenuFixture new];
+            [plug buildMenu]; [plug pollTick]; [plug showPractice];
+            // A fast replug can happen entirely between two inventory polls.
+            static int previous;
+            IOHIDDeviceRef old = (IOHIDDeviceRef)&previous;
+            IOHIDDeviceRef current = plug.activeDevice;
+            plug.activeDevice = old;
+            [plug press:1 at:2]; [plug press:0 at:2.005];
+            dispatch_block_t stale = plug.timer;
+            void *ctx = (__bridge void *)plug;
+            if (order != 2) matched(ctx, kIOReturnSuccess, plug.hidManager, current);
+            if (order != 1) removed(ctx, kIOReturnSuccess, plug.hidManager, old);
+            plug.clock = 4; [plug pollTick];
+            assert(plug.activeDevice == current && !plug.pendingUntil && !plug.usbVerified);
+            assert(stale); stale();
+            assert(!plug.usbStarted);
+            [plug handleDevice:old page:12 usage:0xea value:0 stamp:4.1 now:4.1];
+            [plug press:1 at:5]; [plug press:0 at:5.001];
+            assert(plug.usbVerified && plug.pendingUntil);
+            plug.clock = 5.41; plug.timer();
+            assert(plug.usbStarted && !plug.pendingUntil);
+            [plug.setupWindow close];
+        }
+        puts("ok - replacement before removal or a missing callback rebinds without replaying a gesture");
+        puts("18 menu cases passed");
         return 0;
     }
 }

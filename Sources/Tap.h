@@ -37,11 +37,13 @@ static inline Press readPress(Tap *tap, const void *device, uint32_t page, uint3
     if (!(tap->down & bit)) return NoPress;
     tap->down &= ~bit;
     if (tap->down) return NoPress;
+    // The receiver can emit down and up in the same clock tick. A complete
+    // edge pair is one tap. Use the gap between taps to filter bounce.
     double duration = stamp - tap->start;
     if (duration >= 0.8) return InvalidPress;
     if (tap->lastTap && tap->start - tap->lastTap < 0.5) {
         if (!pending || tap->start - tap->lastTap < 0.08) return NoPress;
-        if (duration < 0.01 || duration > 0.3 || stamp - tap->lastTap > pairWindow)
+        if (duration > 0.3 || stamp - tap->lastTap > pairWindow)
             return InvalidPress;
         tap->lastTap = stamp;
         return DoublePress;
