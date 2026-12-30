@@ -14,16 +14,43 @@
 
 @interface MenuFixture : AppDelegate
 @property int starts, stops;
-@property BOOL denied;
+@property BOOL denied, missingApp, busy;
+@property int requests;
+@property (strong) NSURL *revealed;
+@property double clock;
+@property (copy) dispatch_block_t timer;
 @property (strong) NSMutableDictionary *saved;
 @end
 @implementation MenuFixture
+- (instancetype)init {
+    if ((self = [super init])) {
+        self.saved = [NSMutableDictionary dictionary];
+        self.usb = SetupUSBDetected;
+        self.clock = 1;
+    }
+    return self;
+}
+- (double)now { return self.clock; }
+- (void)openMonitoringPane { self.requests++; }
+- (void)revealBundle:(NSURL *)url { self.revealed = url; }
+- (NSWorkspace *)workspace { abort(); }
+- (void)loadDocuments { abort(); }
+- (void)about { abort(); }
+- (void)doubleSetup { abort(); }
+- (void)setupRules { abort(); }
+- (SendContext *)context { return [SendContext new]; }
+- (BOOL)deliverFinish:(BOOL)finish pid:(pid_t)pid { abort(); }
+- (void)after:(double)delay run:(dispatch_block_t)block { self.timer = block; }
+- (void)press:(long)value at:(double)stamp {
+    self.clock = stamp;
+    [self handleDevice:self.activeDevice page:12 usage:0xE9 value:value stamp:stamp now:stamp];
+}
 - (NSUserDefaults *)options { return (NSUserDefaults *)self; }
 - (BOOL)boolForKey:(NSString *)key { return [self.saved[key] boolValue]; }
 - (void)setBool:(BOOL)value forKey:(NSString *)key { self.saved[key] = @(value); }
 - (BOOL)hasInputMonitoring { return !self.denied; }
 - (void)startHID {
-    if (self.hidManager) return;
+    if (self.hidManager || self.busy || self.usb != SetupUSBDetected) return;
     self.starts++;
     self.hidManager = (IOHIDManagerRef)(__bridge void *)self;
     self.activeDevice = (IOHIDDeviceRef)(__bridge void *)self;
@@ -34,7 +61,7 @@
     self.activeDevice = NULL;
 }
 - (void)openCommand:(NSURL *)url { abort(); }
-- (NSURL *)targetURL { return [NSURL fileURLWithPath:@"/fake.app"]; }
+- (NSURL *)targetURL { return self.missingApp ? nil : [NSURL fileURLWithPath:@"/fake.app"]; }
 @end
 
 int main(void) {
@@ -55,9 +82,9 @@ int main(void) {
             return 1;
         }
         [app toggleTest];
-        assert(spy.writes == 1 && !app.settingsItem.enabled);
+        assert(spy.writes == 1 && app.settingsItem.enabled);
         puts("ok - identical refreshes leave the image alone and test mode changes it once");
-        assert(!app.modeItem.enabled && !app.settingsItem.enabled && !app.detailLine.enabled);
+        assert(!app.modeItem.enabled && app.settingsItem.enabled && !app.detailLine.enabled);
         [app toggleTest];
         assert(app.modeItem.enabled && app.settingsItem.enabled);
         assert([app.detailLine.title containsString:@"Wireless Mic Rx"]);
@@ -85,9 +112,13 @@ int main(void) {
         assert([menu indexOfItem:app.testItem] == testIndex && [menu indexOfItem:app.retryItem] == retryIndex);
         assert(menu.size.width < 480);
         puts("ok - 20 pt menu actions retry, pause and resume without commands or reordering");
+        app.inputState = InputReceiver;
         app.denied = YES;
         [app pollTick];
-        assert(!app.permissionItem.hidden && !app.retryItem.enabled && !app.testItem.enabled);
+        assert([app.detailLine.title containsString:@"Wireless Mic Rx"]);
+        assert([app respondsToSelector:@selector(applicationShouldHandleReopen:hasVisibleWindows:)]);
+        [app pollTick];
+        assert(!app.permissionItem.hidden && !app.retryItem.enabled && app.testItem.enabled);
         app.denied = NO;
         [app pollTick];
         assert(app.permissionItem.hidden && app.retryItem.enabled && app.testItem.enabled);
@@ -101,9 +132,23 @@ int main(void) {
         assert([app.statusLine.title containsString:@"connected"] && app.detailLine.enabled);
         puts("ok - disconnected and paused states stay distinct and input settings recover");
 
+        [app showDevice];
+        for (SetupUSB usb = SetupUSBUnknown; usb <= SetupUSBMultiple; ++usb) {
+            app.usb = usb;
+            [app refreshUI];
+            NSString *expected = usb == SetupUSBDetected ? @"Connected" :
+                usb == SetupUSBMissing ? @"Disconnected" : @"Unverified";
+            assert([app.buttonRow.value.stringValue isEqual:expected]);
+        }
+        [app pollTick];
+        assert(!app.activeDevice);
+        app.usb = SetupUSBDetected;
+        [app pollTick];
+        assert(app.activeDevice && [app.buttonRow.value.stringValue isEqual:@"Connected"]);
+        puts("ok - stale HID state cannot verify a missing, unknown or ambiguous receiver");
         app.loginStatus = SMAppServiceStatusRequiresApproval;
         [app refreshUI];
-        assert(app.loginItem.state == NSControlStateValueMixed && [app.loginItem.title containsString:@"Approve"]);
+        assert(!app.loginItem.state && [app.loginLabel.stringValue containsString:@"Approve"]);
         app.loginStatus = SMAppServiceStatusEnabled;
         [app refreshUI];
         assert(app.loginItem.state == NSControlStateValueOn);
@@ -120,21 +165,96 @@ int main(void) {
         assert([[rows[1] representedObject] isEqual:@"notes"] && [rows[2] isSeparatorItem]);
         puts("ok - current modes take precedence over duplicate Documents keys");
         app.saved = [NSMutableDictionary dictionary];
-        NSMenuItem *doubleItem = [menu itemWithTitle:@"Double Tap"];
-        NSMenu *actions = doubleItem.submenu;
-        assert(doubleItem.enabled && actions && app.finishItem.enabled && app.reviewItem.enabled);
-        assert(!app.finishItem.state && !app.reviewItem.state);
-        assert([actions itemWithTitle:@"Set Up Double Tap…"].enabled);
-        assert([actions itemWithTitle:@"Open Accessibility…"].action == @selector(openAccessibility));
+        [app showTab:ButtonTab];
+        assert(![menu itemWithTitle:@"Double Tap"] && app.finishItem.enabled && app.reviewItem.enabled);
+        assert(!app.finishItem.state && !app.reviewItem.state && app.accessibilityButton.hidden);
         spy.writes = 0;
-        [actions performActionForItemAtIndex:[actions indexOfItem:app.finishItem]];
-        assert(app.finishItem.state && !app.reviewItem.state);
-        [actions performActionForItemAtIndex:[actions indexOfItem:app.reviewItem]];
+        [app.finishItem performClick:nil];
+        assert(app.finishItem.state && !app.reviewItem.state && !app.accessibilityButton.hidden);
+        [app.reviewItem performClick:nil];
         assert(app.finishItem.state && app.reviewItem.state);
-        [actions performActionForItemAtIndex:[actions indexOfItem:app.finishItem]];
+        [app.finishItem performClick:nil];
         assert(!app.finishItem.state && app.reviewItem.state);
         assert(!spy.writes && app.saved.count == 2 && menu.size.width < 480);
-        puts("ok - native Double Tap submenu toggles separate checkmarks without rewriting the icon");
-        puts("8 menu cases passed");
+        puts("ok - Button switches independently persist without rewriting the icon");
+        [app.setupWindow close];
+
+        app = [MenuFixture new];
+        menu = [app buildMenu];
+        [app beginSessionAtLogin:YES testButton:NO];
+        [app menuWillOpen:menu];
+        [app menuDidClose:menu];
+        assert(!app.setupWindow && !app.saved.count);
+        [app applicationShouldHandleReopen:NSApp hasVisibleWindows:NO];
+        NSWindow *window = app.setupWindow;
+        assert(window && !window.visible && app.tabs.selectedSegment == DeviceTab);
+        [app applicationShouldHandleReopen:NSApp hasVisibleWindows:YES];
+        assert(window == app.setupWindow);
+        puts("ok - quiet login and menu tracking, reopen reuses one window");
+        app.denied = YES;
+        app.inputState = InputReceiver;
+        [app pollTick];
+        assert([app.micRow.value.stringValue isEqual:@"Wireless Mic Rx"] && !app.requests);
+        [app.helpButton performClick:nil];
+        assert(app.plan.step == SetupPermissionHelp && !app.requests);
+        [app.helpButton performClick:nil];
+        assert([app.revealed isEqual:NSBundle.mainBundle.bundleURL]);
+        [app.monitorButton performClick:nil];
+        assert(app.requests == 1);
+        [app.primaryButton performClick:nil];
+        assert(app.requests == 1 && app.plan.step == SetupPermissionHelp);
+        [window close];
+        MenuFixture *next = [MenuFixture new];
+        next.saved = app.saved;
+        next.denied = YES;
+        [next buildMenu];
+        [next beginSessionAtLogin:NO testButton:NO];
+        assert(next.setupOpen && next.plan.step == SetupPermissionHelp && !next.requests);
+        next.denied = NO;
+        [next windowDidBecomeKey:[NSNotification notificationWithName:NSWindowDidBecomeKeyNotification object:next.setupWindow]];
+        assert(!next.helpRequested && ![next.saved[helpKey] boolValue] && !next.requests);
+        [next.setupWindow close];
+        puts("ok - explicit permission help survives relaunch, recovery clears it without a request");
+
+        app.denied = NO;
+        [app pollTick];
+        app.finishEnabled = YES;
+        [app press:1 at:2]; [app press:0 at:2.05];
+        assert(app.pendingUntil && app.timer);
+        [app showDevice];
+        app.timer();
+        assert(!app.pendingUntil);
+        [app press:1 at:3]; [app press:0 at:3.05];
+        assert(!app.pendingUntil && !app.message);
+        [app.primaryButton performClick:nil];
+        assert(app.testing && app.tabs.selectedSegment == PracticeTab);
+        [app press:1 at:4]; [app press:0 at:4.05];
+        assert([app.message containsString:@"Tap detected"]);
+        [app showTab:ButtonTab];
+        assert(!app.testing && !app.pendingUntil);
+        [app showPractice];
+        [app press:1 at:5];
+        [app.doneButton performClick:nil];
+        assert(!app.testing && !app.setupOpen);
+        [app press:0 at:5.05];
+        assert(!app.pendingUntil);
+        puts("ok - setup and Practice drain deferred taps, pairs and partial presses");
+        NSAppleEventDescriptor *event = [NSAppleEventDescriptor appleEventWithEventClass:kCoreEventClass
+            eventID:kAEOpenApplication targetDescriptor:NSAppleEventDescriptor.currentProcessDescriptor
+            returnID:kAutoGenerateReturnID transactionID:kAnyTransactionID];
+        assert(!isBackgroundLaunch(event) && !isBackgroundLaunch(nil));
+        [event setParamDescriptor:[NSAppleEventDescriptor descriptorWithEnumCode:keyAELaunchedAsLogInItem] forKeyword:keyAEPropData];
+        assert(isBackgroundLaunch(event));
+        MenuFixture *cli = [MenuFixture new];
+        [cli buildMenu];
+        [cli beginSessionAtLogin:NO testButton:YES];
+        assert(cli.testing && !cli.setupWindow);
+        [cli press:1 at:2]; [cli press:0 at:2.05];
+        assert([cli.detailLine.title containsString:@"Tap detected"]);
+        [cli endPractice];
+        assert(!cli.testing && !cli.pendingUntil);
+        puts("ok - login event detection and --test-button receipt without a window");
+        puts("13 menu cases passed");
+        return 0;
     }
 }

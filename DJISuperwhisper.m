@@ -8,6 +8,7 @@
 #import "Sources/Menu.h"
 
 #import "Sources/Send.h"
+#import "Sources/Controls.h"
 
 static double seconds(uint64_t ticks) {
     static mach_timebase_info_data_t scale;
@@ -15,17 +16,31 @@ static double seconds(uint64_t ticks) {
     return (double)ticks * scale.numer / scale.denom / NSEC_PER_SEC;
 }
 
-@interface AppDelegate : NSObject <NSApplicationDelegate, NSMenuDelegate> {
+@interface AppDelegate : NSObject <NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate> {
     Tap tap;
     AXObserverRef focusObserver;
 }
 @property (strong) NSStatusItem *statusItem;
 @property (strong) NSMenuItem *statusLine, *detailLine, *permissionItem, *pauseItem, *testItem, *settingsItem;
-@property (strong) NSMenuItem *retryItem, *modeItem, *loginItem;
+@property (strong) NSMenuItem *retryItem, *modeItem;
+@property (strong) NSWindow *setupWindow;
+@property (strong) NSSegmentedControl *tabs;
+@property (strong) NSScrollView *scroll;
+@property (strong) NSArray<NSStackView *> *pages;
+@property (strong) NSImage *setupIcon;
+@property (strong) NSTextField *headline, *instructions, *loginLabel, *sendHint, *practiceReceipt;
+@property (strong) SetupRow *usbRow, *accessRow, *buttonRow, *appRow, *micRow;
+@property (strong) NSButton *primaryButton, *helpButton, *monitorButton, *accessibilityButton, *practiceButton, *doneButton;
+@property (strong) NSSwitch *loginItem, *finishItem, *reviewItem;
+@property (strong) NSPopUpButton *modeButton;
+@property CGFloat textSize;
+@property SetupUSB usb;
+@property BOOL helpRequested, setupOpen, backgroundLaunch;
+@property SetupPlan plan;
 @property (copy) NSString *displayedIcon;
 @property InputState inputState;
 @property SMAppServiceStatus loginStatus;
-@property BOOL live, checking, loginBusy, loadingModes, tracking;
+@property BOOL live, checking, loginBusy, loadingModes, tracking, refreshPending;
 @property NSUInteger commandNumber, loginRevision;
 @property (strong) NSURL *installedURL;
 @property (copy) NSArray<NSDictionary *> *modes;
@@ -35,7 +50,7 @@ static double seconds(uint64_t ticks) {
 @property (nonatomic, assign) IOHIDDeviceRef activeDevice;
 @property BOOL paused, testing, inFlight, failed;
 @property (copy) NSString *message;
-@property (strong) NSMenuItem *finishItem, *reviewItem;
+
 @property BOOL finishEnabled, reviewEnabled, canPair;
 @property double pendingUntil, reviewUntil;
 @property NSUInteger gesture;
@@ -47,6 +62,9 @@ static double seconds(uint64_t ticks) {
 - (void)handleDevice:(IOHIDDeviceRef)device page:(uint32_t)page usage:(uint32_t)usage
                value:(long)value stamp:(double)stamp now:(double)now;
 - (void)stopHID;
+- (void)showTab:(SetupTab)tab;
+- (void)refreshWindow:(SetupState)state;
+- (void)updateModeButton;
 @end
 
 // All HID callbacks run on the main run loop. Forget partial presses across sessions.
@@ -186,7 +204,7 @@ static void changedFocus(AXObserverRef observer, AXUIElementRef element, CFStrin
     self.first = self.review = nil;
     self.reviewUntil = 0;
     [self stopWatching];
-    if (self.paused || self.inFlight || self.testing || !self.activeDevice || ![self hasInputMonitoring]) {
+    if (self.paused || self.inFlight || self.testing || self.setupOpen || !self.activeDevice || ![self hasInputMonitoring]) {
         [self cancelGesture];
         return;
     }
@@ -289,7 +307,7 @@ static void changedFocus(AXObserverRef observer, AXUIElementRef element, CFStrin
 - (void)openCommand:(NSURL *)url {
     BOOL settings = [url.host isEqual:@"settings"];
     BOOL mode = [url.host isEqual:@"mode"];
-    if (!url || self.inFlight || self.testing || (!settings && !mode && self.paused)) return;
+    if (!url || self.inFlight || self.testing || (!settings && !mode && (self.paused || self.setupOpen))) return;
     if (settings || mode || self.pendingUntil) [self cancelGesture];
     NSURL *target = self.targetURL;
     if (self.live) self.installedURL = target;
@@ -337,7 +355,7 @@ static void changedFocus(AXObserverRef observer, AXUIElementRef element, CFStrin
 
 - (void)handleDevice:(IOHIDDeviceRef)device page:(uint32_t)page usage:(uint32_t)usage
                value:(long)value stamp:(double)stamp now:(double)now {
-    if (self.paused || self.inFlight) return;
+    if (self.paused || self.inFlight || (self.setupOpen && !self.testing)) return;
     BOOL pairing = self.testing || self.finishEnabled || self.reviewEnabled;
     Press press = readPress(&tap, device, page, usage, value, stamp, now, pairing,
                             self.pendingUntil > 0);
@@ -389,8 +407,11 @@ static void changedFocus(AXObserverRef observer, AXUIElementRef element, CFStrin
 }
 
 - (void)changeOption:(NSMenuItem *)sender {
+    [self toggleOption:sender.representedObject];
+}
+
+- (void)toggleOption:(NSString *)key {
     [self cancelGesture];
-    NSString *key = sender.representedObject;
     NSUserDefaults *defaults = self.options;
     [defaults setBool:![defaults boolForKey:key] forKey:key];
     [self loadOptions:defaults];
@@ -409,7 +430,7 @@ static void changedFocus(AXObserverRef observer, AXUIElementRef element, CFStrin
 - (void)doubleSetup {
     [self cancelGesture];
     showInfo(@"Double Tap in T3 Code",
-        @"Use Test Button first. Some Mini firmware uses a double tap to switch connections. Leave both options off if the receiver misses taps.\n\n"
+        @"Try Practice first. Some Mini firmware uses a double tap to switch connections. Leave both options off if the receiver misses taps.\n\n"
         @"On macOS 14.2 or later, choose Open Accessibility and allow DJI Superwhisper. Focus your T3 chat and release modifier keys. Single taps wait 0.4 seconds.\n\n"
         @"Finish & Send during dictation requires Superwhisper 3.4+ and Settings → Shortcuts → Send set to ⌃⌥⌘S. Superwhisper pastes and sends without review.\n\n"
         @"Send After Review posts Return. Stop with one tap, check the paste, then double tap within 30 seconds in the same chat.");
@@ -423,25 +444,10 @@ static void changedFocus(AXObserverRef observer, AXUIElementRef element, CFStrin
     self.statusLine = [NSMenuItem sectionHeaderWithTitle:@"Wireless Mic Rx"];
     [menu addItem:self.statusLine];
     self.detailLine = addRow(menu, self, @"Checking input…", nil, NULL, @"");
-    self.permissionItem = addRow(menu, self, @"Open Input Monitoring…", @"lock.shield", @selector(requestInputMonitoring), @"");
+    self.permissionItem = addRow(menu, self, @"Review Input Monitoring…", @"lock.shield", @selector(showDevice), @"");
     [menu addItem:NSMenuItem.separatorItem];
-    self.testItem = addRow(menu, self, @"Test Button", @"button.programmable", @selector(toggleTest), @"t");
+    self.testItem = addRow(menu, self, @"Practice…", @"hand.tap", @selector(showPractice), @"t");
     self.testItem.toolTip = @"Check the pairing button without recording";
-    NSMenuItem *doubleItem = addRow(menu, self, @"Double Tap", @"hand.tap", NULL, @"");
-    NSMenu *actions = [NSMenu new];
-    doubleItem.submenu = actions;
-    doubleItem.enabled = YES;
-    actions.autoenablesItems = NO;
-    [actions addItem:[NSMenuItem sectionHeaderWithTitle:@"T3 Code chat only"]];
-    self.finishItem = addRow(actions, self, @"Finish & Send", nil, @selector(changeOption:), @"");
-    self.finishItem.representedObject = finishKey;
-    self.finishItem.toolTip = @"While dictating, double tap to paste and send without review";
-    self.reviewItem = addRow(actions, self, @"Send After Review", nil, @selector(changeOption:), @"");
-    self.reviewItem.representedObject = reviewKey;
-    self.reviewItem.toolTip = @"Stop with one tap. Review the pasted text, then double tap within 30 seconds.";
-    [actions addItem:NSMenuItem.separatorItem];
-    addRow(actions, self, @"Set Up Double Tap…", @"info.circle", @selector(doubleSetup), @"");
-    addRow(actions, self, @"Open Accessibility…", @"lock.shield", @selector(openAccessibility), @"");
     self.pauseItem = addRow(menu, self, @"Pause Button", @"pause", @selector(togglePause), @"p");
     self.retryItem = addRow(menu, self, @"Retry Connection", @"arrow.clockwise", @selector(retry), @"r");
     [menu addItem:NSMenuItem.separatorItem];
@@ -449,16 +455,16 @@ static void changedFocus(AXObserverRef observer, AXUIElementRef element, CFStrin
     self.modeItem.submenu = [NSMenu new];
     self.modeItem.submenu.autoenablesItems = NO;
     [self rebuildModes];
-    self.settingsItem = addRow(menu, self, @"Superwhisper Settings…", @"slider.horizontal.3", @selector(openSettings), @",");
-    self.loginItem = addRow(menu, self, @"Launch at Login", nil, @selector(changeLogin), @"");
     [menu addItem:NSMenuItem.separatorItem];
-    addRow(menu, self, @"About DJI Superwhisper", @"info.circle", @selector(about), @"");
+    self.settingsItem = addRow(menu, self, @"Settings…", @"gearshape", @selector(showDevice), @",");
     addRow(menu, self, @"Quit DJI Superwhisper", @"power", @selector(quitApp), @"q");
     return menu;
 }
 
 - (void)refreshUI {
-    BOOL permitted = [self hasInputMonitoring];
+    SetupAccess access = self.live ? setupAccess(IOHIDCheckAccess(kIOHIDRequestTypeListenEvent)) :
+        ([self hasInputMonitoring] ? SetupAccessGranted : SetupAccessDenied);
+    BOOL permitted = access == SetupAccessGranted;
     BOOL installed = (self.live ? self.installedURL : self.targetURL) != nil;
     if (installed && !self.message && self.failed) self.failed = NO;
     NSString *icon = @"transmitter";
@@ -470,63 +476,57 @@ static void changedFocus(AXObserverRef observer, AXUIElementRef element, CFStrin
         case InputUnavailable: detail = @"Selected mic unavailable"; break;
         default: detail = @"Check input in Superwhisper"; break;
     }
-    if (self.paused) {
-        icon = @"pause.circle";
-        status = @"Button paused";
-        detail = @"Resume to reconnect";
-    } else if (!permitted) {
-        icon = @"exclamationmark.triangle";
-        status = @"Input Monitoring required";
-        detail = @"Allow access to the button";
-    } else if (!self.hidManager) {
-        icon = @"exclamationmark.triangle";
-        status = @"Receiver busy · Retrying…";
-        detail = @"Quit other button apps";
-    } else if (!self.activeDevice) {
-        icon = @"mic.slash";
-        status = @"USB receiver offline";
-        detail = @"Connect the USB-C receiver";
-    } else if (self.testing) {
-        icon = @"checkmark.circle";
-        status = @"Wireless Mic Rx · Button test";
-        detail = self.message ?: @"Tap the button · No recording";
-    } else if (!installed || self.failed) {
-        icon = @"exclamationmark.triangle";
-        detail = installed ? @"Couldn’t open Superwhisper" : @"Install Superwhisper";
-    } else {
-        if (self.inputState == InputMismatch || self.inputState == InputUnavailable)
-            icon = @"exclamationmark.triangle";
-        if (self.message && (self.inputState == InputReceiver || self.finishEnabled || self.reviewEnabled)) detail = self.message;
+    if (permitted && self.helpRequested) [self setPermissionHelp:NO];
+    SetupState state = { .usb = self.usb, .access = access,
+        .activeDevice = !!self.activeDevice, .hidBlocked = !self.hidManager, .paused = self.paused,
+        .installed = installed, .helpRequested = self.helpRequested, .input = self.inputState };
+    self.plan = setupPlan(state);
+    if (self.setupWindow) [self refreshWindow:state];
+    if (self.plan.step != SetupReady) icon = @"exclamationmark.triangle";
+    switch (self.plan.step) {
+        case SetupPaused: icon = @"pause.circle"; status = @"Button paused"; break;
+        case SetupConnect: icon = @"mic.slash"; status = @"USB receiver offline"; break;
+        case SetupDisconnectExtras: status = @"Connect just one receiver"; break;
+        case SetupPermission: case SetupPermissionHelp: status = @"Input Monitoring required"; break;
+        case SetupCheckUSB: status = @"USB receiver unverified"; break;
+        case SetupBusy: status = @"Receiver busy · Retrying…"; break;
+        case SetupWaiting: status = @"Button offline · Waiting…"; break;
+        case SetupInstall: status = @"Install Superwhisper"; break;
+        case SetupChooseInput: case SetupReady: break;
     }
-    if (self.finishItem.state != self.finishEnabled) self.finishItem.state = self.finishEnabled;
-    if (self.reviewItem.state != self.reviewEnabled) self.reviewItem.state = self.reviewEnabled;
+    if (self.testing && buttonConnected(state)) {
+        icon = @"checkmark.circle";
+        status = @"Wireless Mic Rx · Practice";
+        detail = self.message ?: @"Tap the button · No recording";
+    } else if (self.failed && installed) {
+        icon = @"exclamationmark.triangle";
+        status = @"Couldn’t open Superwhisper";
+    } else if (self.setupOpen && self.plan.step == SetupReady) {
+        status = @"Close settings to dictate";
+    } else if (self.message && self.plan.step == SetupReady) detail = self.message;
     setTitle(self.statusLine, status);
     setTitle(self.detailLine, detail);
-    BOOL canInspect = self.activeDevice && permitted && installed && !self.inFlight &&
-                      !self.failed && !self.paused && !self.testing && !self.message;
+    BOOL canInspect = buttonConnected(state) && installed && !self.inFlight &&
+                      !self.failed && !self.testing && !self.message;
     if (canInspect != self.detailLine.enabled) {
         self.detailLine.action = canInspect ? @selector(openSettings) : NULL;
         self.detailLine.image = canInspect ? symbol(@"mic") : nil;
         self.detailLine.toolTip = canInspect ? @"Check the microphone in Superwhisper Settings → Sound" : nil;
         self.detailLine.enabled = canInspect;
     }
-    setHidden(self.permissionItem, permitted);
+    setHidden(self.permissionItem, self.plan.step != SetupPermission && self.plan.step != SetupPermissionHelp);
     NSString *pause = self.paused ? @"Resume Button" : @"Pause Button";
     if (![self.pauseItem.title isEqual:pause]) {
         self.pauseItem.title = pause;
         self.pauseItem.image = symbol(self.paused ? @"play" : @"pause");
     }
-    setTitle(self.testItem, self.testing ? @"End Button Test" : @"Test Button");
-    setEnabled(self.testItem, self.testing || (self.activeDevice && !self.inFlight && permitted && !self.paused));
+    setTitle(self.testItem, self.testing ? @"End Practice" : @"Practice…");
+    SEL testAction = self.testing ? @selector(endPractice) : @selector(showPractice);
+    if (self.testItem.action != testAction) self.testItem.action = testAction;
+    setEnabled(self.testItem, !self.inFlight);
+    setHidden(self.retryItem, !permitted || self.paused || (self.plan.step == SetupReady && !self.failed));
     setEnabled(self.retryItem, permitted && !self.paused && !self.inFlight);
-    setEnabled(self.settingsItem, installed && !self.inFlight && !self.testing);
-    setEnabled(self.modeItem, self.settingsItem.enabled && !self.loadingModes);
-    BOOL approval = self.loginStatus == SMAppServiceStatusRequiresApproval;
-    setTitle(self.loginItem, approval ? @"Approve Login in Settings…" : @"Launch at Login");
-    NSControlStateValue check = self.loginStatus == SMAppServiceStatusEnabled ? NSControlStateValueOn :
-        approval ? NSControlStateValueMixed : NSControlStateValueOff;
-    if (self.loginItem.state != check) self.loginItem.state = check;
-    setEnabled(self.loginItem, !self.loginBusy);
+    setEnabled(self.modeItem, installed && !self.inFlight && !self.testing && !self.loadingModes);
     if (![self.displayedIcon isEqual:icon]) {
         self.displayedIcon = icon;
         self.statusItem.button.image = [icon isEqual:@"transmitter"] ? transmitter() : symbol(icon);
@@ -577,6 +577,7 @@ static void changedFocus(AXObserverRef observer, AXUIElementRef element, CFStrin
     addRow(menu, self, @"Load from Documents…", @"folder", @selector(loadDocuments), @"");
     addRow(menu, self, @"Set Up App Rules…", @"app.badge", @selector(setupRules), @"");
     self.modesDirty = NO;
+    [self updateModeButton];
 }
 
 - (void)loadDocuments {
@@ -607,7 +608,11 @@ static void changedFocus(AXObserverRef observer, AXUIElementRef element, CFStrin
 }
 
 - (void)checkEnvironmentIncludingModes:(BOOL)includeModes {
-    if (!self.live || self.checking) return;
+    if (!self.live) return;
+    if (self.checking) {
+        if (includeModes) self.refreshPending = YES;
+        return;
+    }
     self.checking = YES;
     NSUInteger revision = self.loginRevision;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
@@ -618,6 +623,10 @@ static void changedFocus(AXObserverRef observer, AXUIElementRef element, CFStrin
         if (includeModes) modes = readModes([NSHomeDirectory() stringByAppendingPathComponent:@"superwhisper/modes"]) ?: @[];
         dispatch_async(dispatch_get_main_queue(), ^{
             self.checking = NO;
+            if (self.refreshPending) {
+                self.refreshPending = NO;
+                [self checkEnvironmentIncludingModes:YES];
+            }
             self.installedURL = target;
             self.inputState = input;
             if (!self.loginBusy && self.loginRevision == revision) self.loginStatus = login;
@@ -632,8 +641,9 @@ static void changedFocus(AXObserverRef observer, AXUIElementRef element, CFStrin
 }
 
 - (void)changeLogin {
-    if (self.loginBusy) return;
+    if (!self.live || self.loginBusy) return;
     if (self.loginStatus == SMAppServiceStatusRequiresApproval) {
+        [self refreshUI];
         [SMAppService openSystemSettingsLoginItems];
         return;
     }
@@ -658,6 +668,12 @@ static void changedFocus(AXObserverRef observer, AXUIElementRef element, CFStrin
 }
 
 - (void)requestInputMonitoring {
+    [self setPermissionHelp:YES];
+    [self refreshUI];
+    [self openMonitoringPane];
+}
+
+- (void)openMonitoringPane {
     IOHIDRequestAccess(kIOHIDRequestTypeListenEvent);
     [self.workspace openURL:[NSURL URLWithString:
         @"x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"]];
@@ -676,7 +692,12 @@ static void changedFocus(AXObserverRef observer, AXUIElementRef element, CFStrin
 }
 
 - (void)pollTick {
-    if (self.paused || ![self hasInputMonitoring]) [self stopHID];
+    if (self.live) {
+        SetupUSB previous = self.usb;
+        self.usb = setupUSBInventory();
+        if (previous != self.usb) [self checkEnvironmentIncludingModes:YES];
+    }
+    if (self.paused || self.usb != SetupUSBDetected || ![self hasInputMonitoring]) [self stopHID];
     else [self startHID];
     [self refreshUI];
 }
@@ -686,14 +707,20 @@ static void changedFocus(AXObserverRef observer, AXUIElementRef element, CFStrin
     [self pollTick];
 }
 
+#import "Sources/SetupWindow.h"
+
+- (void)applicationWillFinishLaunching:(NSNotification *)note {
+    self.backgroundLaunch = isBackgroundLaunch(NSAppleEventManager.sharedAppleEventManager.currentAppleEvent);
+}
+
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
-    [self loadOptions:self.options];
+    self.backgroundLaunch |= isBackgroundLaunch(NSAppleEventManager.sharedAppleEventManager.currentAppleEvent);
     self.live = YES;
     [self checkEnvironmentIncludingModes:YES];
-    self.testing = [NSProcessInfo.processInfo.arguments containsObject:@"--test-button"];
+
     self.statusItem = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     self.statusItem.menu = [self buildMenu];
-    [self pollTick];
+    [self beginSessionAtLogin:self.backgroundLaunch testButton:[NSProcessInfo.processInfo.arguments containsObject:@"--test-button"]];
     [NSTimer scheduledTimerWithTimeInterval:10 repeats:YES block:^(NSTimer *timer) {
         [self checkEnvironmentIncludingModes:NO];
     }];
